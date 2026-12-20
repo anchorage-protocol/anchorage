@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { IdentityId, NodeId } from '@anchorage/contracts';
+import type { IdentityId, NodeId, ProposalId } from '@anchorage/contracts';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FakeGithubApi } from './auth-github.js';
+import { FakeOrcidApi } from './auth-orcid.js';
+import { FakeClock } from './clock.js';
 import { type ProdServerHandle, parseProdConfig, runProdServer } from './run-prod.js';
 import { Server } from './server.js';
 import { SqliteStore } from './sqlite-store.js';
@@ -26,6 +30,7 @@ describe('parseProdConfig', () => {
       db_path: '/tmp/anchorage.db',
       host: '127.0.0.1',
       port: 8080,
+      review_preset: 'prod',
     });
   });
 
@@ -229,6 +234,190 @@ describe('parseProdConfig', () => {
         ANCHORAGE_REVERIFY_BATCH_SIZE: '8',
       }),
     ).toThrow(/ANCHORAGE_REVERIFY_INTERVAL_MS/);
+  });
+
+  it('parses ANCHORAGE_REVIEW_PRESET and all ANCHORAGE_REVIEW_* overrides', () => {
+    const cfg = parseProdConfig({
+      ANCHORAGE_DB_PATH: '/tmp/x.db',
+      ANCHORAGE_REVIEW_PRESET: 'default',
+      ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS: '3600',
+      ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL: '2',
+      ANCHORAGE_REVIEW_RATE_LIMIT_ACTIONS: '100',
+      ANCHORAGE_REVIEW_RATE_LIMIT_EPOCH_SECONDS: '1800',
+      ANCHORAGE_REVIEW_REQUIRED_VOTES: '3',
+      ANCHORAGE_REVIEW_CONTESTED_VOTES_TO_ACCEPT: '4',
+      ANCHORAGE_REVIEW_CALIBRATION_EVERY_N: '5',
+      ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES: 'false',
+      ANCHORAGE_REVIEW_ASSIGNMENT_MIN_RECENT: '1.5',
+      ANCHORAGE_REVIEW_ASSIGNMENT_MIN_DEMONSTRATED: '2.25',
+      ANCHORAGE_REVIEW_SYNTHESIS_MIN_EXCERPTS: '3',
+    });
+    expect(cfg.review_preset).toBe('default');
+    expect(cfg.review).toEqual({
+      assignment_ttl_seconds: 3600,
+      min_attestation_level: 2,
+      rate_limit_actions_per_epoch: 100,
+      rate_limit_epoch_seconds: 1800,
+      votes_to_accept: 3,
+      votes_to_reject: 3,
+      contested_votes_to_accept: 4,
+      calibration_inject_every_n: 5,
+      calibration_staged_copies: false,
+      assignment_min_recent: 1.5,
+      assignment_min_demonstrated: 2.25,
+      synthesis_frontier_min_excerpts: 3,
+    });
+
+    const infCfg = parseProdConfig({
+      ANCHORAGE_DB_PATH: '/tmp/x.db',
+      ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS: 'Infinity',
+      ANCHORAGE_REVIEW_RATE_LIMIT_ACTIONS: 'Infinity',
+      ANCHORAGE_REVIEW_RATE_LIMIT_EPOCH_SECONDS: 'Infinity',
+      ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES: 'true',
+      ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL: '0',
+    });
+    expect(infCfg.review).toEqual({
+      assignment_ttl_seconds: Number.POSITIVE_INFINITY,
+      rate_limit_actions_per_epoch: Number.POSITIVE_INFINITY,
+      rate_limit_epoch_seconds: Number.POSITIVE_INFINITY,
+      calibration_staged_copies: true,
+      min_attestation_level: 0,
+    });
+  });
+
+  it('refuses malformed ANCHORAGE_REVIEW_PRESET or ANCHORAGE_REVIEW_* overrides', () => {
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_PRESET: 'custom',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_PRESET/);
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS: '0',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS/);
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL: '-1',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL/);
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES: 'yes',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES/);
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_ASSIGNMENT_MIN_RECENT: '-0.5',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_ASSIGNMENT_MIN_RECENT/);
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_REVIEW_REQUIRED_VOTES: '0',
+      }),
+    ).toThrow(/ANCHORAGE_REVIEW_REQUIRED_VOTES/);
+  });
+
+  it('parses NCBI API key and verifier cache max entries, refusing invalid cache caps', () => {
+    const cfg = parseProdConfig({
+      ANCHORAGE_DB_PATH: '/tmp/x.db',
+      ANCHORAGE_NCBI_API_KEY: 'ncbi-secret-key',
+      ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES: '1000',
+    });
+    expect(cfg.ncbi_api_key).toBe('ncbi-secret-key');
+    expect(cfg.verifier_cache_max_entries).toBe(1000);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES: '0',
+      }),
+    ).toThrow(/ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES/);
+  });
+
+  it('parses ORCID config standalone or alongside GitHub and enforces secret + base URL', () => {
+    const cfg = parseProdConfig({
+      ANCHORAGE_DB_PATH: '/tmp/x.db',
+      ANCHORAGE_ORCID_CLIENT_ID: 'APP-ORCID123',
+      ANCHORAGE_ORCID_CLIENT_SECRET: 'orcid-shhh',
+      ANCHORAGE_ORCID_SANDBOX: 'true',
+      ANCHORAGE_PUBLIC_BASE_URL: 'https://mcp.anchorage.test/',
+      ANCHORAGE_ISSUANCE_CAP_PER_EPOCH: '5',
+      ANCHORAGE_ISSUANCE_EPOCH_SECONDS: '3600',
+    });
+    expect(cfg.github).toBeUndefined();
+    expect(cfg.orcid).toEqual({
+      client_id: 'APP-ORCID123',
+      client_secret: 'orcid-shhh',
+      sandbox: true,
+      issuance_cap_per_epoch: 5,
+      issuance_epoch_seconds: 3600,
+    });
+    expect(cfg.public_base_url).toBe('https://mcp.anchorage.test');
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ORCID_CLIENT_ID: 'APP-ORCID123',
+        ANCHORAGE_PUBLIC_BASE_URL: 'https://mcp.anchorage.test',
+      }),
+    ).toThrow(/ANCHORAGE_ORCID_CLIENT_SECRET is required/);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ORCID_CLIENT_ID: 'APP-ORCID123',
+        ANCHORAGE_ORCID_CLIENT_SECRET: 'orcid-shhh',
+      }),
+    ).toThrow(/ANCHORAGE_PUBLIC_BASE_URL is required/);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ORCID_CLIENT_ID: 'APP-ORCID123',
+        ANCHORAGE_ORCID_CLIENT_SECRET: 'orcid-shhh',
+        ANCHORAGE_ORCID_SANDBOX: 'nope',
+        ANCHORAGE_PUBLIC_BASE_URL: 'https://mcp.anchorage.test',
+      }),
+    ).toThrow(/ANCHORAGE_ORCID_SANDBOX/);
+  });
+
+  it('parses stale-proposal archival scheduler knobs and enforces companion pairing', () => {
+    const cfg = parseProdConfig({
+      ANCHORAGE_DB_PATH: '/tmp/x.db',
+      ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS: '60000',
+      ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS: '604800',
+    });
+    expect(cfg.archive_stale_interval_ms).toBe(60_000);
+    expect(cfg.archive_stale_window_seconds).toBe(604_800);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS: '60000',
+      }),
+    ).toThrow(/ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS is required/);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS: '604800',
+      }),
+    ).toThrow(/requires ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS/);
+
+    expect(() =>
+      parseProdConfig({
+        ANCHORAGE_DB_PATH: '/tmp/x.db',
+        ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS: '0',
+        ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS: '604800',
+      }),
+    ).toThrow(/ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS/);
   });
 });
 
@@ -709,5 +898,350 @@ describe('runProdServer (end-to-end against an on-disk SQLite file)', () => {
     });
     const res = await fetch(`${handle.http.url}/healthz`);
     expect(res.status).toBe(200);
+  });
+
+  it('activates PROD_REVIEW_CONFIG by default (enforcing min_attestation_level >= 1) and honors review_preset=default', async () => {
+    const dbPath = join(tmp, 'review-preset.db');
+    let causeId: string;
+    let subTopicId: string;
+    let att0Secret: string;
+    let att1Secret: string;
+    const seedStore = new SqliteStore({ path: dbPath });
+    try {
+      const seedServer = new Server({ store: seedStore, verifier: new FakeVerifier() });
+      const cause = seedServer.bootstrap.createCause({ name: 'CRC', description: 'colon cancer' });
+      const sub = seedServer.bootstrap.seedSubTopic({
+        cause_id: cause.id,
+        name: 'ctDNA-MRD',
+        description: 'mrd',
+        scope_query: 'ctDNA',
+      });
+      causeId = cause.id;
+      subTopicId = sub.id;
+      const att0 = seedServer.bootstrap.mintIdentity({
+        display_name: 'unverified',
+        attestation_level: 0,
+      });
+      const att1 = seedServer.bootstrap.mintIdentity({
+        display_name: 'verified',
+        attestation_level: 1,
+      });
+      att0Secret = seedServer.bootstrap.bindAgentCredential({
+        identity_id: att0.id,
+        label: 'a0',
+      }).secret;
+      att1Secret = seedServer.bootstrap.bindAgentCredential({
+        identity_id: att1.id,
+        label: 'a1',
+      }).secret;
+    } finally {
+      seedStore.close();
+    }
+
+    const callPropose = async (url: string, secret: string, pmid: string) => {
+      const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${secret}` } },
+      });
+      const client = new Client({ name: 'prod-review-test', version: '0.0.0' });
+      await client.connect(transport as unknown as Parameters<typeof client.connect>[0]);
+      try {
+        return await client.callTool({
+          name: 'propose_anchor',
+          arguments: {
+            cause_id: causeId,
+            home_sub_topic_id: subTopicId,
+            content: 'Trial anchor',
+            external_ref: { kind: 'pmid', value: pmid },
+          },
+        });
+      } finally {
+        await client.close();
+      }
+    };
+
+    // Default boot applies PROD_REVIEW_CONFIG: attestation_level 0 is refused, level 1 passes.
+    handle = await runProdServer({
+      config: { db_path: dbPath, host: '127.0.0.1', port: 0 },
+      verifier: new FakeVerifier(),
+      log: () => {},
+    });
+    const refused = await callPropose(handle.http.url, att0Secret, '1001');
+    expect(refused.isError).toBe(true);
+    expect(JSON.stringify(refused)).toContain('attestation');
+
+    const accepted = await callPropose(handle.http.url, att1Secret, '1002');
+    expect(accepted.isError).toBeFalsy();
+    await handle.close();
+    handle = undefined;
+
+    // Explicit review_preset: 'default' reverts to inert defaults (attestation_level 0 allowed).
+    handle = await runProdServer({
+      config: { db_path: dbPath, host: '127.0.0.1', port: 0, review_preset: 'default' },
+      verifier: new FakeVerifier(),
+      log: () => {},
+    });
+    const allowedOnDefault = await callPropose(handle.http.url, att0Secret, '1003');
+    expect(allowedOnDefault.isError).toBeFalsy();
+  });
+
+  it('wires ORCID OAuth standalone (and persists DCR client across restart)', async () => {
+    const dbPath = join(tmp, 'orcid.db');
+    const BASE = 'https://mcp.anchorage.test';
+    handle = await runProdServer({
+      config: {
+        db_path: dbPath,
+        host: '127.0.0.1',
+        port: 0,
+        orcid: { client_id: 'APP-ORCID', client_secret: 'orcid-secret', sandbox: true },
+        public_base_url: BASE,
+      },
+      verifier: new FakeVerifier(),
+      orcidApi: new FakeOrcidApi(),
+      log: () => {},
+    });
+
+    const redirect = 'https://client.test/cb';
+    const reg = (await (
+      await fetch(`${handle.http.url}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [redirect], client_name: 'ORCID Restart Client' }),
+      })
+    ).json()) as { client_id: string };
+    const clientId = reg.client_id;
+
+    // Restart server against the same SQLite DB; previously registered client must survive.
+    await handle.close();
+    handle = await runProdServer({
+      config: {
+        db_path: dbPath,
+        host: '127.0.0.1',
+        port: 0,
+        orcid: { client_id: 'APP-ORCID', client_secret: 'orcid-secret', sandbox: true },
+        public_base_url: BASE,
+      },
+      verifier: new FakeVerifier(),
+      orcidApi: new FakeOrcidApi(),
+      log: () => {},
+    });
+
+    const verifier = 'orcid-prod-verifier-'.repeat(4);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const authz = await fetch(
+      `${handle.http.url}/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: redirect,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        resource: `${BASE}/mcp`,
+        state: 'orcid-restart',
+      })}`,
+    );
+    expect(authz.status).toBe(200);
+    const html = await authz.text();
+    expect(html).toContain('Authorize with ORCID');
+    expect(html).not.toContain('Authorize with GitHub');
+    const orcidHref = /href="([^"]*orcid\.test[^"]*)"/.exec(html)?.[1]?.replace(/&amp;/g, '&');
+    const sid = new URL(orcidHref as string).searchParams.get('state') as string;
+
+    const cb = await fetch(
+      `${handle.http.url}/auth/orcid/callback?${new URLSearchParams({ state: sid, code: 'orcid_web_code_test' })}`,
+      { redirect: 'manual' },
+    );
+    expect(cb.status).toBe(302);
+    const code = new URL(cb.headers.get('location') as string).searchParams.get('code') as string;
+
+    const tok = (await (
+      await fetch(`${handle.http.url}/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: clientId,
+          code,
+          code_verifier: verifier,
+          redirect_uri: redirect,
+          resource: `${BASE}/mcp`,
+        }).toString(),
+      })
+    ).json()) as { access_token: string };
+    expect(tok.access_token).toBeTruthy();
+
+    const acct = await fetch(`${handle.http.url}/account`, {
+      headers: { Authorization: `Bearer ${tok.access_token}` },
+    });
+    expect(acct.status).toBe(200);
+    const profile = (await acct.json()) as { identity: { identity_provider: string } };
+    expect(profile.identity.identity_provider).toBe('orcid');
+  });
+
+  it('passes ANCHORAGE_NCBI_API_KEY into LiveFetchVerifier when no custom verifier is injected', async () => {
+    const dbPath = join(tmp, 'ncbi-key.db');
+    let causeId: string;
+    let subTopicId: string;
+    let secret: string;
+    const seedStore = new SqliteStore({ path: dbPath });
+    try {
+      const seedServer = new Server({ store: seedStore, verifier: new FakeVerifier() });
+      const cause = seedServer.bootstrap.createCause({ name: 'CRC', description: 'colon cancer' });
+      const sub = seedServer.bootstrap.seedSubTopic({
+        cause_id: cause.id,
+        name: 'ctDNA-MRD',
+        description: 'mrd',
+        scope_query: 'ctDNA',
+      });
+      causeId = cause.id;
+      subTopicId = sub.id;
+      const alice = seedServer.bootstrap.mintIdentity({
+        display_name: 'alice',
+        attestation_level: 2,
+      });
+      secret = seedServer.bootstrap.bindAgentCredential({
+        identity_id: alice.id,
+        label: 'agent',
+      }).secret;
+    } finally {
+      seedStore.close();
+    }
+
+    const realFetch = globalThis.fetch;
+    const seenNcbiUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://eutils.ncbi.nlm.nih.gov/')) {
+        seenNcbiUrls.push(url);
+        return new Response('1. J Clin Oncol. 2022.\n\nTrial Title\n\nDoe J.\n\nAbstract body.', {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }
+      return realFetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    try {
+      handle = await runProdServer({
+        config: {
+          db_path: dbPath,
+          host: '127.0.0.1',
+          port: 0,
+          ncbi_api_key: 'test-ncbi-key-123',
+          verifier_cache_max_entries: 16,
+        },
+        log: () => {},
+      });
+
+      const transport = new StreamableHTTPClientTransport(new URL(`${handle.http.url}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${secret}` } },
+      });
+      const client = new Client({ name: 'ncbi-key-test', version: '0.0.0' });
+      await client.connect(transport as unknown as Parameters<typeof client.connect>[0]);
+      try {
+        const res = await client.callTool({
+          name: 'propose_anchor',
+          arguments: {
+            cause_id: causeId,
+            home_sub_topic_id: subTopicId,
+            content: 'Trial Title',
+            external_ref: { kind: 'pmid', value: '35657323' },
+          },
+        });
+        expect(res.isError).toBeFalsy();
+      } finally {
+        await client.close();
+      }
+      expect(seenNcbiUrls).toHaveLength(1);
+      expect(new URL(seenNcbiUrls[0] as string).searchParams.get('api_key')).toBe(
+        'test-ncbi-key-123',
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it('ticks the stale-proposal archival scheduler when enabled and logs archived proposals', async () => {
+    const dbPath = join(tmp, 'archive-stale.db');
+    let proposalId: ProposalId;
+    const seedStore = new SqliteStore({ path: dbPath });
+    try {
+      // Seed a staged proposal with a vote stamped far in the past (2020)
+      // so the live wall-clock archival sweep immediately sees it as stale.
+      const seedServer = new Server({
+        store: seedStore,
+        clock: new FakeClock('2020-01-01T00:00:00.000Z', 1000),
+        verifier: new FakeVerifier(),
+      });
+      const alice = seedServer.bootstrap.mintIdentity({
+        display_name: 'alice',
+        attestation_level: 2,
+      });
+      const bob = seedServer.bootstrap.mintIdentity({
+        display_name: 'bob',
+        attestation_level: 2,
+      });
+      const cause = seedServer.bootstrap.createCause({ name: 'CRC', description: 'colon cancer' });
+      const st = seedServer.bootstrap.seedSubTopic({
+        cause_id: cause.id,
+        name: 'ctDNA-MRD',
+        description: 'mrd',
+        scope_query: 'ctDNA',
+      });
+      const proposed = await seedServer.tools.proposeAnchor(
+        { identity_id: alice.id },
+        {
+          cause_id: cause.id,
+          home_sub_topic_id: st.id,
+          content: 'Stale trial',
+          external_ref: { kind: 'pmid', value: '99' },
+        },
+      );
+      proposalId = proposed.proposal_id;
+      await seedServer.tools.castReviewVote(
+        { identity_id: bob.id },
+        {
+          proposal_id: proposalId,
+          decision: 'revise',
+          rationale: 'needs clarification',
+        },
+      );
+    } finally {
+      seedStore.close();
+    }
+
+    const tickLogs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    handle = await runProdServer({
+      config: {
+        db_path: dbPath,
+        host: '127.0.0.1',
+        port: 0,
+        archive_stale_interval_ms: 50,
+        archive_stale_window_seconds: 60,
+      },
+      verifier: new FakeVerifier(),
+      log: (message, fields) =>
+        tickLogs.push(fields !== undefined ? { message, fields } : { message }),
+    });
+
+    let archived = false;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const probe = new SqliteStore({ path: dbPath });
+      try {
+        const p = probe.proposals.get(proposalId);
+        if (p?.status === 'unresolved-archived') {
+          archived = true;
+          break;
+        }
+      } finally {
+        probe.close();
+      }
+    }
+    expect(archived).toBe(true);
+    expect(
+      tickLogs.some(
+        (l) => l.message === 'anchorage.archive_stale.tick' && l.fields?.['archived_count'] === 1,
+      ),
+    ).toBe(true);
   });
 });

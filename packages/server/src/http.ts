@@ -4,7 +4,9 @@ import {
   type Server as NodeHttpServer,
   type ServerResponse,
 } from 'node:http';
+import type { AgentCredentialId } from '@anchorage/contracts';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { Caller } from './auth.js';
 import type { GithubOAuthAuthenticator } from './auth-github.js';
 import { ServerError, type ServerErrorCode } from './errors.js';
 import { buildMcpServer } from './mcp.js';
@@ -251,6 +253,14 @@ export function buildHttpHandler(opts: AnchorageHttpOpts): AnchorageHttpHandler 
           sendOAuth(res, await oauth.githubCallback(url.searchParams));
           return;
         }
+        if (pathname === '/auth/orcid/callback') {
+          if (method !== 'GET') {
+            sendMethodNotAllowed(res, ['GET']);
+            return;
+          }
+          sendOAuth(res, await oauth.orcidCallback(url.searchParams));
+          return;
+        }
         if (pathname === '/token') {
           if (method !== 'POST') {
             sendMethodNotAllowed(res, ['POST']);
@@ -259,6 +269,82 @@ export function buildHttpHandler(opts: AnchorageHttpOpts): AnchorageHttpHandler 
           sendOAuth(res, oauth.token(await readFormOrJsonBody(req)));
           return;
         }
+      }
+
+      // Bearer-authenticated self-service account endpoints. Same
+      // auth boundary as `/mcp` (`extractBearer` →
+      // `server.authenticator.authenticate`, 401 + `WWW-Authenticate`
+      // on failure). Keeps account management off MCP `tools/list` so
+      // agent tool surfaces and golden cassettes stay unchanged.
+      if (pathname === '/account') {
+        if (method !== 'GET') {
+          sendMethodNotAllowed(res, ['GET']);
+          return;
+        }
+        const caller = authenticateBearer(server, req, res, wwwAuthenticate);
+        if (!caller) return;
+        const profile = await server.account.getProfile(caller);
+        sendJson(res, 200, profile);
+        return;
+      }
+
+      if (pathname === '/account/profile') {
+        if (method !== 'PATCH') {
+          sendMethodNotAllowed(res, ['PATCH']);
+          return;
+        }
+        const caller = authenticateBearer(server, req, res, wwwAuthenticate);
+        if (!caller) return;
+        const body = await readJsonBody(req);
+        const rawDisplayName =
+          typeof body === 'object' && body !== null
+            ? (body as Record<string, unknown>)['display_name']
+            : undefined;
+        if (typeof rawDisplayName !== 'string') {
+          sendJson(res, 400, {
+            code: 'invalid_input',
+            message: 'display_name is required (PATCH JSON {"display_name": "..."})',
+          });
+          return;
+        }
+        const identity = await server.account.updateDisplayName(caller, {
+          display_name: rawDisplayName,
+        });
+        sendJson(res, 200, identity);
+        return;
+      }
+
+      const revokeMatch = /^\/account\/credentials\/([^/]+)\/revoke$/.exec(pathname);
+      if (revokeMatch) {
+        if (method !== 'POST') {
+          sendMethodNotAllowed(res, ['POST']);
+          return;
+        }
+        const caller = authenticateBearer(server, req, res, wwwAuthenticate);
+        if (!caller) return;
+        let credentialId: string;
+        try {
+          credentialId = decodeURIComponent(revokeMatch[1] ?? '');
+        } catch {
+          sendJson(res, 400, {
+            code: 'invalid_input',
+            message: 'malformed credential_id in path',
+          });
+          return;
+        }
+        const out = await server.account.revokeCredential(caller, {
+          credential_id: credentialId as AgentCredentialId,
+        });
+        log('account.credential.revoked', {
+          identity_id: caller.identity_id,
+          credential_id: out.credential_id,
+          changed: out.changed,
+        });
+        sendJson(res, 200, {
+          revoked: true,
+          credential_id: out.credential_id,
+        });
+        return;
       }
 
       // Slice 5b — web tier delegation. Any path the MCP / auth /
@@ -364,6 +450,38 @@ async function handleMcp(
   await transport.handleRequest(req, res);
 }
 
+// Bearer-token resolution for `/account/*`. Mirrors `handleMcp`'s
+// auth boundary: missing/invalid/revoked bearer returns 401 with
+// RFC 9728 `WWW-Authenticate` when the OAuth AS is wired.
+function authenticateBearer(
+  server: Server,
+  req: IncomingMessage,
+  res: ServerResponse,
+  wwwAuthenticate: string | undefined,
+): Caller | undefined {
+  const authChallenge = wwwAuthenticate ? { 'WWW-Authenticate': wwwAuthenticate } : undefined;
+  const token = extractBearer(req);
+  if (token === undefined) {
+    sendJson(
+      res,
+      401,
+      { code: 'unauthorized', message: 'missing or malformed Authorization: Bearer header' },
+      authChallenge,
+    );
+    return undefined;
+  }
+  try {
+    return server.authenticator.authenticate(token);
+  } catch (err) {
+    if (err instanceof ServerError) {
+      const headers = err.code === 'unauthorized' ? authChallenge : undefined;
+      sendJson(res, serverErrorStatus(err.code), { code: err.code, message: err.message }, headers);
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 // The unauthenticated routes the per-IP throttle covers. Everything
 // here either spends an upstream budget (GitHub device codes), mints
 // unauthenticated state (DCR registrations, authorize sessions), or
@@ -374,7 +492,8 @@ function isThrottledPath(pathname: string): boolean {
     pathname === '/register' ||
     pathname === '/authorize' ||
     pathname === '/token' ||
-    pathname.startsWith('/auth/github/')
+    pathname.startsWith('/auth/github/') ||
+    pathname.startsWith('/auth/orcid/')
   );
 }
 

@@ -66,13 +66,19 @@ export function html(strings: TemplateStringsArray, ...values: unknown[]): Raw {
 // request for two pages of read-only content. If the stylesheet
 // grows, slice 5c can split it into a separately-cached
 // `/static/anchorage.css` route.
-export function renderDocument(opts: { title: string; stylesheet: Raw; body: Raw }): string {
+export function renderDocument(opts: {
+  title: string;
+  stylesheet: Raw;
+  body: Raw;
+  extraHead?: Raw;
+}): string {
   const doc = html`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${opts.title}</title>
+<link rel="alternate" type="application/atom+xml" title="Anchorage Activity Feed" href="/feed.xml">${opts.extraHead ? html`\n${opts.extraHead}` : null}
 <style>${opts.stylesheet}</style>
 </head>
 <body>

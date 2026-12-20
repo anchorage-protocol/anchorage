@@ -18,23 +18,41 @@ import type {
   ReviewVoteId,
   SubTopic,
   SubTopicId,
+  Timestamp,
 } from '@anchorage/contracts';
 import type { VerifiedRef } from './verifier.js';
 
+export interface OAuthRegisteredClient {
+  client_id: string;
+  redirect_uris: string[];
+  client_name: string;
+  last_seen_ms: number;
+}
+
+export interface CalibrationCopyRecord {
+  source_proposal_id: ProposalId;
+  expected_decision: 'accept' | 'reject';
+  cause_id: CauseId;
+  sub_topic_id: SubTopicId;
+  assigned_to: IdentityId;
+  created_at: Timestamp;
+}
+
 // MapLike is the access pattern the server (and the testbed-side
 // reporting/projection code) actually uses against the store: get one
-// record by key, upsert one record by key, iterate all records, count
-// records, iterate [key, value] pairs. The full `Map` surface is
-// intentionally not required — the SQLite-backed adapter (slice 2)
-// implements only what the codebase reaches for, which keeps the
-// per-table wrapper small. Iteration order is insertion order on both
-// backends: JavaScript `Map` guarantees it natively; `SqliteStore`
-// orders by `rowid` to match. JavaScript's `Map` satisfies this shape
-// directly (its `set` returns `this`, assignable to `void`), so
-// `MemoryStore`'s fields remain plain Maps.
+// record by key, upsert one record by key, delete one record by key,
+// iterate all records, count records, iterate [key, value] pairs. The
+// full `Map` surface is intentionally not required — the SQLite-backed
+// adapter (slice 2) implements only what the codebase reaches for,
+// which keeps the per-table wrapper small. Iteration order is insertion
+// order on both backends: JavaScript `Map` guarantees it natively;
+// `SqliteStore` orders by `rowid` to match. JavaScript's `Map`
+// satisfies this shape directly (its `set` returns `this`, assignable
+// to `void`), so `MemoryStore`'s fields remain plain Maps.
 export interface MapLike<K, V> {
   get(key: K): V | undefined;
   set(key: K, value: V): void;
+  delete(key: K): boolean;
   values(): IterableIterator<V>;
   entries(): IterableIterator<[K, V]>;
   readonly size: number;
@@ -144,6 +162,13 @@ export interface Store {
   // identity-clustering projection — slice 4 — is where historical
   // signals surface for surveillance, not enforcement).
   readonly rateLimits: MapLike<IdentityId, { epoch: number; count: number }>;
+  // Persisted dynamic-registration OAuth 2.1 clients (RFC 7591).
+  readonly oauthClients: MapLike<string, OAuthRegisteredClient>;
+  // Calibration v2 staged copy metadata, keyed by the synthetic staged
+  // proposal's ProposalId. Keeps ground truth and assignee isolation
+  // server-side while presenting a structurally identical staged
+  // proposal to the assigned reviewer.
+  readonly calibrationCopies: MapLike<ProposalId, CalibrationCopyRecord>;
 }
 
 // In-memory Store. Used by the testbed (cassettes need deterministic id
@@ -178,4 +203,6 @@ export class MemoryStore implements Store {
   readonly identityProviderSubjects = new Map<string, IdentityId>();
   readonly idpIssuanceCounters = new Map<string, { epoch: number; count: number }>();
   readonly rateLimits = new Map<IdentityId, { epoch: number; count: number }>();
+  readonly oauthClients = new Map<string, OAuthRegisteredClient>();
+  readonly calibrationCopies = new Map<ProposalId, CalibrationCopyRecord>();
 }

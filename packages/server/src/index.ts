@@ -29,6 +29,20 @@ export {
   type GithubSigninResult,
   type GithubUser,
 } from './auth-github.js';
+export {
+  computeOrcidAttestationLevel,
+  FakeOrcidApi,
+  type FakeOrcidScenario,
+  ORCID_ID_PATTERN,
+  type OrcidApi,
+  OrcidApiHttp,
+  type OrcidApiHttpOpts,
+  OrcidOAuthAuthenticator,
+  type OrcidOAuthAuthenticatorOpts,
+  type OrcidProfile,
+  type OrcidTokenExchange,
+  type OrcidWebSigninResult,
+} from './auth-orcid.js';
 export { type Clock, FakeClock, SystemClock } from './clock.js';
 export { ServerError, type ServerErrorCode } from './errors.js';
 export {
@@ -48,18 +62,37 @@ export {
 } from './live-fetch-verifier.js';
 export { buildMcpServer, type McpBuildOptions } from './mcp.js';
 export { OAuthProvider, type OAuthProviderOpts, type OAuthResult } from './oauth.js';
-export { InProcessReader, type InProcessReaderOpts } from './reader.js';
+export {
+  InProcessCuratorReader,
+  InProcessReader,
+  type InProcessReaderOpts,
+} from './reader.js';
 export {
   type GithubConfig,
+  type OrcidConfig,
   type ProdConfig,
   type ProdServerDeps,
   type ProdServerHandle,
   parseProdConfig,
   runProdServer,
 } from './run-prod.js';
-export { Server, type ServerDeps } from './server.js';
+export {
+  type AccountCredentialSummary,
+  type AccountIdentitySummary,
+  type AccountProfile,
+  PROD_REVIEW_CONFIG,
+  type ReviewConfig,
+  Server,
+  type ServerDeps,
+} from './server.js';
 export { SqliteStore, type SqliteStoreOptions } from './sqlite-store.js';
-export { type MapLike, MemoryStore, type Store } from './store.js';
+export {
+  type CalibrationCopyRecord,
+  type MapLike,
+  MemoryStore,
+  type OAuthRegisteredClient,
+  type Store,
+} from './store.js';
 export {
   FakeVerifier,
   normalizeForSpanMatch,

@@ -20,7 +20,7 @@ import type {
   SubTopic,
   SubTopicId,
 } from '@anchorage/contracts';
-import type { MapLike, Store } from './store.js';
+import type { CalibrationCopyRecord, MapLike, OAuthRegisteredClient, Store } from './store.js';
 import type { VerifiedRef } from './verifier.js';
 
 // SqliteStore is the production-runtime backend for the Server's data
@@ -76,6 +76,7 @@ interface CountRow {
 class JsonTable<K extends string, V> implements MapLike<K, V> {
   readonly #getStmt: ReturnType<DatabaseSync['prepare']>;
   readonly #setStmt: ReturnType<DatabaseSync['prepare']>;
+  readonly #deleteStmt: ReturnType<DatabaseSync['prepare']>;
   readonly #valuesStmt: ReturnType<DatabaseSync['prepare']>;
   readonly #entriesStmt: ReturnType<DatabaseSync['prepare']>;
   readonly #countStmt: ReturnType<DatabaseSync['prepare']>;
@@ -86,6 +87,7 @@ class JsonTable<K extends string, V> implements MapLike<K, V> {
     this.#setStmt = db.prepare(
       `INSERT INTO "${table}" (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     );
+    this.#deleteStmt = db.prepare(`DELETE FROM "${table}" WHERE key = ?`);
     this.#valuesStmt = db.prepare(`SELECT value FROM "${table}" ORDER BY rowid`);
     this.#entriesStmt = db.prepare(`SELECT key, value FROM "${table}" ORDER BY rowid`);
     this.#countStmt = db.prepare(`SELECT COUNT(*) AS n FROM "${table}"`);
@@ -98,6 +100,11 @@ class JsonTable<K extends string, V> implements MapLike<K, V> {
 
   set(key: K, value: V): void {
     this.#setStmt.run(key, JSON.stringify(value));
+  }
+
+  delete(key: K): boolean {
+    const result = this.#deleteStmt.run(key);
+    return Number(result.changes) > 0;
   }
 
   *values(): IterableIterator<V> {
@@ -146,6 +153,8 @@ export class SqliteStore implements Store {
   readonly identityProviderSubjects: MapLike<string, IdentityId>;
   readonly idpIssuanceCounters: MapLike<string, { epoch: number; count: number }>;
   readonly rateLimits: MapLike<IdentityId, { epoch: number; count: number }>;
+  readonly oauthClients: MapLike<string, OAuthRegisteredClient>;
+  readonly calibrationCopies: MapLike<ProposalId, CalibrationCopyRecord>;
 
   constructor(opts: SqliteStoreOptions) {
     this.db = new DatabaseSync(opts.path);
@@ -172,6 +181,8 @@ export class SqliteStore implements Store {
     this.identityProviderSubjects = new JsonTable(this.db, 'identity_provider_subjects');
     this.idpIssuanceCounters = new JsonTable(this.db, 'idp_issuance_counters');
     this.rateLimits = new JsonTable(this.db, 'rate_limits');
+    this.oauthClients = new JsonTable(this.db, 'oauth_clients');
+    this.calibrationCopies = new JsonTable(this.db, 'calibration_copies');
   }
 
   // BEGIN IMMEDIATE / COMMIT with rollback on throw. Re-entrant by

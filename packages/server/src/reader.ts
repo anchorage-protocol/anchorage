@@ -1,4 +1,5 @@
 import type {
+  ActivityFeed,
   CauseDirectory,
   CauseId,
   ContributorProfile,
@@ -8,6 +9,8 @@ import type {
   NodeId,
   NodeNeighborhood,
   Proposal,
+  ProposalDetail,
+  ProposalId,
   QueryFrontierOutput,
   Subgraph,
   SubTopicDetail,
@@ -54,7 +57,7 @@ export class InProcessReader implements AnchorageReader {
   }
 
   async getCauseDirectory(): Promise<CauseDirectory> {
-    return this.server.resources.getCauseDirectory(this.caller);
+    return this.server.resources.getCauseDirectory(this.caller, { include_stats: true });
   }
 
   async getSubTopicDetail(id: SubTopicId): Promise<SubTopicDetail> {
@@ -79,6 +82,17 @@ export class InProcessReader implements AnchorageReader {
 
   async getManuscript(id: SubTopicId): Promise<Manuscript> {
     return this.server.resources.getManuscript(this.caller, id);
+  }
+
+  async getProposalDetail(id: ProposalId): Promise<ProposalDetail> {
+    return this.server.resources.getProposalDetail(this.caller, id);
+  }
+
+  async getActivityFeed(options?: {
+    sub_topic_id?: SubTopicId;
+    limit?: number;
+  }): Promise<ActivityFeed> {
+    return this.server.resources.getActivityFeed(this.caller, options);
   }
 }
 

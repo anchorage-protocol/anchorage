@@ -4,6 +4,7 @@
     { "path": "packages/contracts" },
     { "path": "packages/server" },
     { "path": "packages/testbed" },
-    { "path": "packages/web" }
+    { "path": "packages/web" },
+    { "path": "packages/worker" }
   ]
 }

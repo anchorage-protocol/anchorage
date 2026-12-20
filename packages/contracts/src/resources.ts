@@ -3,7 +3,9 @@ import { Cause, SubTopic } from './cause.js';
 import { Edge } from './edges.js';
 import { PrincipalStatus } from './identity.js';
 import { CauseId, IdentityId, NodeId, SubTopicId } from './ids.js';
-import { ExternalRef, Node, NodeKind, QuotedSpan } from './nodes.js';
+import { ExternalRef, Node, NodeKind, QuotedSpan, SourceMetadata } from './nodes.js';
+import { Proposal } from './proposals.js';
+import { ReviewDecision } from './reviews.js';
 import { Timestamp } from './timestamps.js';
 
 // MCP-resource read-path shapes (PRD §Read-path tools and resources).
@@ -33,10 +35,21 @@ import { Timestamp } from './timestamps.js';
 // to `active`; `proposed` sub-topics live in the proposal queue
 // (visible via `query_proposals`), and `archived` sub-topics are
 // not contribution targets.
+export const CauseStats = z
+  .object({
+    active_nodes: z.number().int().nonnegative(),
+    staged_proposals: z.number().int().nonnegative(),
+    contributors: z.number().int().nonnegative(),
+    last_activity_at: Timestamp.optional(),
+  })
+  .strict();
+export type CauseStats = z.infer<typeof CauseStats>;
+
 export const CauseWithSubTopics = z
   .object({
     cause: Cause,
     sub_topics: z.array(SubTopic),
+    stats: CauseStats.optional(),
   })
   .strict();
 export type CauseWithSubTopics = z.infer<typeof CauseWithSubTopics>;
@@ -87,6 +100,11 @@ export const NodeNeighborhood = z
     node: Node,
     edges: z.array(Edge),
     neighbors: z.array(Node),
+    proposer_display_name: z.string().optional(),
+    home_sub_topic_name: z.string().optional(),
+    cause_id: CauseId.optional(),
+    cause_name: z.string().optional(),
+    neighbor_proposer_names: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 export type NodeNeighborhood = z.infer<typeof NodeNeighborhood>;
@@ -169,6 +187,8 @@ export const PublicReputationEntry = z
     cause_id: CauseId,
     sub_topic_id: SubTopicId,
     tier: PublicReputationTier,
+    cause_name: z.string().optional(),
+    sub_topic_name: z.string().optional(),
   })
   .strict();
 export type PublicReputationEntry = z.infer<typeof PublicReputationEntry>;
@@ -275,6 +295,9 @@ export const ManuscriptCitation = z
     // proposer's identity id; the public profile resolves through
     // `contributor://{id}`.
     proposer_id: IdentityId,
+    proposer_display_name: z.string().optional(),
+    source_metadata: SourceMetadata.optional(),
+    created_at: Timestamp.optional(),
   })
   .strict();
 export type ManuscriptCitation = z.infer<typeof ManuscriptCitation>;
@@ -317,6 +340,70 @@ export const Manuscript = z
   })
   .strict();
 export type Manuscript = z.infer<typeof Manuscript>;
+
+// ── Proposal detail & activity feed projections ──────────────────
+export const ProposalKind = z.enum([
+  'anchor',
+  'excerpt',
+  'synthesis',
+  'open_question',
+  'supersedes',
+  'membership',
+  'change_of_home',
+  'sub_topic',
+]);
+export type ProposalKind = z.infer<typeof ProposalKind>;
+
+export const ProposalVoteView = z
+  .object({
+    reviewer_id: IdentityId,
+    reviewer_display_name: z.string(),
+    decision: ReviewDecision,
+    rationale: z.string(),
+    created_at: Timestamp,
+  })
+  .strict();
+export type ProposalVoteView = z.infer<typeof ProposalVoteView>;
+
+export const ProposalDetail = z
+  .object({
+    proposal: Proposal,
+    proposer_display_name: z.string(),
+    cause_id: CauseId,
+    cause_name: z.string(),
+    sub_topic_id: SubTopicId.optional(),
+    sub_topic_name: z.string().optional(),
+    source_metadata: SourceMetadata.optional(),
+    votes: z.array(ProposalVoteView),
+    parent_nodes: z.array(Node),
+  })
+  .strict();
+export type ProposalDetail = z.infer<typeof ProposalDetail>;
+
+export const ActivityEntry = z
+  .object({
+    kind: z.enum(['node_accepted', 'proposal_staged', 'proposal_resolved']),
+    id: z.string(),
+    node_kind: NodeKind.optional(),
+    proposal_kind: ProposalKind.optional(),
+    summary: z.string(),
+    cause_id: CauseId,
+    cause_name: z.string(),
+    sub_topic_id: SubTopicId.optional(),
+    sub_topic_name: z.string().optional(),
+    actor_id: IdentityId,
+    actor_display_name: z.string(),
+    timestamp: Timestamp,
+  })
+  .strict();
+export type ActivityEntry = z.infer<typeof ActivityEntry>;
+
+export const ActivityFeed = z
+  .object({
+    entries: z.array(ActivityEntry),
+  })
+  .strict();
+export type ActivityFeed = z.infer<typeof ActivityFeed>;
 
 // ── Resource-name registry ───────────────────────────────────────
 // The full set of resource scheme names exposed by the MCP server.

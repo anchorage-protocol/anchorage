@@ -1,5 +1,8 @@
 import {
+  type ActivityEntry,
+  type ActivityFeed,
   type AgentCredential,
+  type AgentCredentialId,
   type AnchorNode,
   type Assignment,
   type AssignmentId,
@@ -9,16 +12,20 @@ import {
   type Cause,
   type CauseDirectory,
   type CauseId,
+  type CauseStats,
   type ContributorProfile,
   type CreditAttribution,
   type DerivesEdge,
   type Edge,
   type ExcerptNode,
+  type ExternalRef,
   FetchCalibrationBatchInput,
   type FetchCalibrationBatchOutput,
   type FrontierItem,
   type Identity,
   type IdentityId,
+  IdentityProvider,
+  type IdentityRole,
   type Manuscript,
   type ManuscriptCitation,
   type ManuscriptSection,
@@ -28,8 +35,10 @@ import {
   type OpenQuestionNode,
   type PrincipalStatus,
   type Proposal,
+  type ProposalDetail,
   type ProposalId,
   type ProposalPayload,
+  type ProposalVoteView,
   ProposeAnchorInput,
   type ProposeAnchorOutput,
   ProposeChangeOfHomeInput,
@@ -106,7 +115,7 @@ const MintIdentityInput = z
     // surface with `identity_provider: 'github'` + a subject; the
     // entry point is unified by construction so sim and prod produce
     // structurally identical records.
-    identity_provider: z.enum(['harness', 'github']).optional(),
+    identity_provider: IdentityProvider.optional(),
     // Required when `identity_provider` is an IdP-driven provider
     // (anything other than `'harness'`); refused otherwise. Server
     // validates this conditionally at mint time — the strict schema
@@ -143,6 +152,29 @@ type BindAgentCredentialInput = z.infer<typeof BindAgentCredentialInput>;
 export interface BindAgentCredentialResult {
   credential: AgentCredential;
   secret: string;
+}
+
+export interface AccountIdentitySummary {
+  id: IdentityId;
+  display_name: string;
+  status: PrincipalStatus;
+  attestation_level: number;
+  identity_provider: IdentityProvider;
+  role: IdentityRole;
+  created_at: Timestamp;
+}
+
+export interface AccountCredentialSummary {
+  id: AgentCredentialId;
+  label: string;
+  status: PrincipalStatus;
+  created_at: Timestamp;
+  is_current: boolean;
+}
+
+export interface AccountProfile {
+  identity: AccountIdentitySummary;
+  credentials: AccountCredentialSummary[];
 }
 
 const CreateCauseInput = z
@@ -600,6 +632,24 @@ export interface ReviewConfig {
   //     set) where this node is either endpoint. Captures the PRD
   //     §Credit "load-bearing weighting" factor — a node that
   //     participates in more in-scope chains counts more.
+  // Calibration v2 (PRD §Calibration batches): when true,
+  // `drawCalibrationTask` mints a fresh `staged` copy of an eligible
+  // accepted-from-history proposal (closing the status-distinguishability
+  // hole) and deterministically mutates a fraction of copies into
+  // reject-expected overstatement distractors (closing the rubber-stamp
+  // accept-all hole). Defaults false so pre-v2 tests and golden
+  // cassettes stay byte-identical.
+  calibration_staged_copies: boolean;
+  // Fraction of calibration v2 copies mutated into reject-expected
+  // distractors (clamped to [0, 1], driven deterministically via a
+  // Bresenham accumulator over `store.calibrationCopies.size` so
+  // cassette replay remains deterministic). Defaults to 0.5.
+  calibration_distractor_rate: number;
+  // Minimum uncovered active excerpts in a sub-topic required to emit
+  // a `needs_synthesis` frontier item (priority 6, up to 5 parent_ids).
+  // 0 (default) leaves upward synthesis frontier emission disabled so
+  // existing golden cassettes and v0 tests stay byte-identical.
+  synthesis_frontier_min_excerpts: number;
   credit_proposer_weight: number;
   credit_reviewer_weight: number;
   credit_survivor_bonus_per_supersede: number;
@@ -618,6 +668,8 @@ const DEFAULT_REVIEW_CONFIG: ReviewConfig = {
   escalation_requires_votes_to_accept: false,
   contested_votes_to_accept: 0,
   calibration_inject_every_n: 0,
+  calibration_staged_copies: false,
+  calibration_distractor_rate: 0.5,
   calibration_pass_gain: 1,
   calibration_fail_loss: 1,
   calibration_aware_convergence: false,
@@ -639,10 +691,41 @@ const DEFAULT_REVIEW_CONFIG: ReviewConfig = {
   rate_limit_actions_per_epoch: Number.POSITIVE_INFINITY,
   rate_limit_epoch_seconds: Number.POSITIVE_INFINITY,
   corpus_confirmation_depth_floor: 0,
+  synthesis_frontier_min_excerpts: 0,
   credit_proposer_weight: 1.0,
   credit_reviewer_weight: 0.25,
   credit_survivor_bonus_per_supersede: 0.5,
   credit_load_bonus_per_induced_derives: 0.25,
+};
+
+// Live-hardened, testbed-validated production review preset. Preserves
+// the sim≡prod invariant: every enabled defense is a regular
+// `ReviewConfig` knob exercised identically through `Server` and
+// `Store`.
+export const PROD_REVIEW_CONFIG: ReviewConfig = {
+  ...DEFAULT_REVIEW_CONFIG,
+  assignment_ttl_seconds: 86400,
+  escalation_revise_counts_as_reject: true,
+  escalation_requires_votes_to_accept: true,
+  contested_votes_to_accept: 3,
+  calibration_inject_every_n: 4,
+  calibration_staged_copies: true,
+  calibration_distractor_rate: 0.5,
+  calibration_aware_convergence: true,
+  calibration_weight_cap: 3,
+  stratification_enabled: true,
+  stratum_contention_weighted: true,
+  stratum_anti_correlation_threshold: 0.35,
+  demonstrated_half_life_seconds: 180 * 86400,
+  recent_half_life_seconds: 30 * 86400,
+  assignment_min_recent: 0,
+  assignment_min_demonstrated: 0,
+  min_attestation_level: 1,
+  rate_limit_actions_per_epoch: 60,
+  rate_limit_epoch_seconds: 3600,
+  review_credit_contention_alpha: 0.5,
+  corpus_confirmation_depth_floor: 2,
+  synthesis_frontier_min_excerpts: 2,
 };
 
 export interface ServerDeps {
@@ -690,6 +773,63 @@ function decayValue(value: number, elapsedSeconds: number, halfLifeSeconds: numb
   if (!Number.isFinite(halfLifeSeconds)) return value;
   if (elapsedSeconds <= 0) return value;
   return value * 0.5 ** (elapsedSeconds / halfLifeSeconds);
+}
+
+function normalizeExternalRef(ref: ExternalRef): ExternalRef {
+  switch (ref.kind) {
+    case 'doi':
+      return { kind: 'doi', value: ref.value.trim().toLowerCase() };
+    case 'pmid':
+      return { kind: 'pmid', value: ref.value.trim() };
+    case 'url':
+      return { kind: 'url', value: ref.value.trim() };
+  }
+}
+
+function externalRefKey(ref: ExternalRef): string {
+  const normalized = normalizeExternalRef(ref);
+  return `${normalized.kind}:${normalized.value}`;
+}
+
+function buildDistractorPayload(payload: ProposalPayload): ProposalPayload {
+  const distort = (text: string): string =>
+    `Conclusive universal proof contradicting source limitations: ${text} — demonstrated with 100% certainty across all patient populations without exception.`;
+  switch (payload.kind) {
+    case 'anchor':
+    case 'excerpt':
+    case 'synthesis':
+    case 'open_question':
+      return { ...payload, content: distort(payload.content) };
+    case 'supersedes':
+      return { ...payload, rationale: distort(payload.rationale) };
+    case 'membership':
+    case 'change_of_home':
+    case 'sub_topic':
+      return { ...payload };
+  }
+}
+
+function summarizeText(text: string, maxLen = 200): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 3)}...`;
+}
+
+function summarizeProposalPayload(payload: ProposalPayload): string {
+  switch (payload.kind) {
+    case 'anchor':
+    case 'excerpt':
+    case 'synthesis':
+    case 'open_question':
+      return summarizeText(payload.content);
+    case 'supersedes':
+    case 'change_of_home':
+      return summarizeText(payload.rationale);
+    case 'sub_topic':
+      return summarizeText(`${payload.name}: ${payload.description}`);
+    case 'membership':
+      return `membership for ${payload.node_id}`;
+  }
 }
 
 interface MaterializationResult {
@@ -924,9 +1064,19 @@ export class Server {
     // staged work-in-flight already covers that need, even before
     // acceptance materializes the derives edge.
     const hasStagedExcerptChild = new Set<NodeId>();
+    const hasStagedSupersedes = new Set<NodeId>();
+    const coveredByStagedSynthesis = new Set<NodeId>();
     for (const p of this.store.proposals.values()) {
-      if (p.status === 'staged' && p.payload.kind === 'excerpt') {
+      if (p.status !== 'staged') continue;
+      if (this.store.calibrationCopies.get(p.id)) continue;
+      if (p.payload.kind === 'excerpt') {
         hasStagedExcerptChild.add(p.payload.parent_anchor_id);
+      } else if (p.payload.kind === 'supersedes') {
+        hasStagedSupersedes.add(p.payload.from_node_id);
+      } else if (p.payload.kind === 'synthesis') {
+        for (const pid of p.payload.parent_ids) {
+          coveredByStagedSynthesis.add(pid);
+        }
       }
     }
     // Same reasoning, one step earlier in the lifecycle: an anchor
@@ -947,11 +1097,20 @@ export class Server {
     // stops shielding the work once its TTL passes.
     const nowMs = Date.parse(this.clock.now());
     const hasInFlightExcerptAssignment = new Set<NodeId>();
+    const hasInFlightSupersedesAssignment = new Set<NodeId>();
+    const coveredByInFlightSynthesis = new Set<NodeId>();
     for (const a of this.store.assignments.values()) {
-      if (a.task.kind !== 'excerpt') continue;
       if (a.status !== 'accepted') continue;
       if (a.ttl_at !== undefined && Date.parse(a.ttl_at) <= nowMs) continue;
-      hasInFlightExcerptAssignment.add(a.task.parent_anchor_id);
+      if (a.task.kind === 'excerpt') {
+        hasInFlightExcerptAssignment.add(a.task.parent_anchor_id);
+      } else if (a.task.kind === 'supersedes') {
+        hasInFlightSupersedesAssignment.add(a.task.from_node_id);
+      } else if (a.task.kind === 'synthesis') {
+        for (const pid of a.task.parent_ids) {
+          coveredByInFlightSynthesis.add(pid);
+        }
+      }
     }
 
     for (const node of this.store.nodes.values()) {
@@ -971,7 +1130,11 @@ export class Server {
           anchor_id: node.id,
           priority: 5,
         });
-      } else if (node.status === 'unresolvable') {
+      } else if (
+        node.status === 'unresolvable' &&
+        !hasStagedSupersedes.has(node.id) &&
+        !hasInFlightSupersedesAssignment.has(node.id)
+      ) {
         items.push({
           kind: 'unresolvable_anchor',
           cause_id: home.cause_id,
@@ -982,8 +1145,43 @@ export class Server {
       }
     }
 
+    if (this.review.synthesis_frontier_min_excerpts > 0) {
+      const minExcerpts = this.review.synthesis_frontier_min_excerpts;
+      for (const st of this.store.subTopics.values()) {
+        if (st.status !== 'active') continue;
+        const cause = this.store.causes.get(st.cause_id);
+        if (cause?.status !== 'active') continue;
+        const uncovered: ExcerptNode[] = [];
+        for (const node of this.store.nodes.values()) {
+          if (node.kind !== 'excerpt') continue;
+          if (node.status !== 'active') continue;
+          if (node.home_sub_topic_id !== st.id && !node.scope_memberships.includes(st.id)) {
+            continue;
+          }
+          if (hasDerivesChild.has(node.id)) continue;
+          if (coveredByStagedSynthesis.has(node.id)) continue;
+          if (coveredByInFlightSynthesis.has(node.id)) continue;
+          uncovered.push(node);
+        }
+        if (uncovered.length >= minExcerpts) {
+          uncovered.sort((a, b) => {
+            if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
+            return a.id.localeCompare(b.id);
+          });
+          items.push({
+            kind: 'needs_synthesis',
+            cause_id: st.cause_id,
+            sub_topic_id: st.id,
+            parent_ids: uncovered.slice(0, 5).map((n) => n.id),
+            priority: 6,
+          });
+        }
+      }
+    }
+
     for (const p of this.store.proposals.values()) {
       if (p.status !== 'staged') continue;
+      if (this.store.calibrationCopies.get(p.id)) continue;
       const located = this.locateProposalForReview(p);
       if (!located) continue;
       items.push({
@@ -1423,6 +1621,16 @@ export class Server {
       if (!parent || (parent.kind === 'anchor' && parent.status === 'unresolvable')) {
         return false;
       }
+    } else if (a.task.kind === 'supersedes') {
+      const fromNode = this.store.nodes.get(a.task.from_node_id);
+      if (!fromNode || (fromNode.status !== 'active' && fromNode.status !== 'unresolvable')) {
+        return false;
+      }
+    } else if (a.task.kind === 'synthesis' || a.task.kind === 'open_question') {
+      for (const pid of a.task.parent_ids) {
+        const parent = this.store.nodes.get(pid);
+        if (parent?.status !== 'active') return false;
+      }
     }
     return true;
   }
@@ -1483,10 +1691,7 @@ export class Server {
     return task.cause_id;
   }
 
-  // Map a frontier item to a concrete assignment task. Returns null
-  // for frontier kinds that don't have a v0 task mapping
-  // (`unresolvable_anchor` needs a re-anchor task variant the schema
-  // doesn't carry; `needs_synthesis` has no v0 derivation heuristic).
+  // Map a frontier item to a concrete assignment task.
   private frontierItemToTask(item: FrontierItem): AssignmentTask | null {
     switch (item.kind) {
       case 'orphan_anchor':
@@ -1499,8 +1704,19 @@ export class Server {
       case 'needs_review':
         return { kind: 'review', proposal_id: item.proposal_id };
       case 'unresolvable_anchor':
+        return {
+          kind: 'supersedes',
+          cause_id: item.cause_id,
+          sub_topic_id: item.sub_topic_id,
+          from_node_id: item.anchor_id,
+        };
       case 'needs_synthesis':
-        return null;
+        return {
+          kind: 'synthesis',
+          cause_id: item.cause_id,
+          sub_topic_id: item.sub_topic_id,
+          parent_ids: item.parent_ids,
+        };
     }
   }
 
@@ -1569,10 +1785,19 @@ export class Server {
   ): AssignmentTask | null {
     const reviewerCounts =
       this.review.corpus_confirmation_depth_floor > 0 ? this.corpusReviewerCounts() : null;
+    const alreadyCopiedSources = this.review.calibration_staged_copies
+      ? new Set<ProposalId>(
+          [...this.store.calibrationCopies.values()]
+            .filter((rec) => rec.assigned_to === callerId)
+            .map((rec) => rec.source_proposal_id),
+        )
+      : null;
     const candidates: Proposal[] = [];
     for (const p of this.store.proposals.values()) {
       if (p.status !== 'accepted') continue;
+      if (this.store.calibrationCopies.get(p.id)) continue;
       if (p.proposer_id === callerId) continue;
+      if (alreadyCopiedSources?.has(p.id)) continue;
       const located = this.locateProposalForReview(p);
       if (!located || located.cause_id !== causeId) continue;
       // Corpus-confirmation depth floor — same filter
@@ -1605,7 +1830,148 @@ export class Server {
     });
     const top = candidates[0];
     if (!top) return null;
-    return { kind: 'review', proposal_id: top.id };
+
+    if (!this.review.calibration_staged_copies) {
+      return { kind: 'review', proposal_id: top.id };
+    }
+
+    // Calibration v2 (PRD §Calibration batches): mint a fresh `staged`
+    // copy of the validated source proposal so the item is
+    // indistinguishable from live staged work on `query_proposals`, and
+    // deterministically mutate a fraction into reject-expected
+    // overstatement distractors using a Bresenham accumulator over
+    // `store.calibrationCopies.size` (no Math.random() — 100% replay
+    // deterministic).
+    const rate = Math.max(0, Math.min(1, this.review.calibration_distractor_rate));
+    const issuedCount = this.store.calibrationCopies.size;
+    let expectedDecision: 'accept' | 'reject' =
+      Math.floor((issuedCount + 1) * rate) > Math.floor(issuedCount * rate) ? 'reject' : 'accept';
+    let source: Proposal = top;
+    if (expectedDecision === 'reject') {
+      const mutatable = candidates.find((p) => p.payload.kind !== 'membership');
+      if (mutatable) {
+        source = mutatable;
+      } else {
+        expectedDecision = 'accept';
+      }
+    }
+    const located = this.locateProposalForReview(source);
+    if (!located) return null;
+
+    const now = this.clock.now();
+    const copyId = this.idGen.proposalId();
+    const copyPayload =
+      expectedDecision === 'reject' ? buildDistractorPayload(source.payload) : source.payload;
+    const copyProposal: Proposal = {
+      id: copyId,
+      proposer_id: source.proposer_id,
+      status: 'staged',
+      payload: copyPayload,
+      created_at: now,
+      updated_at: now,
+    };
+    this.store.proposals.set(copyId, copyProposal);
+    const verifiedRef = this.store.verifiedRefs.get(source.id);
+    if (verifiedRef) {
+      this.store.verifiedRefs.set(copyId, verifiedRef);
+    }
+    this.store.calibrationCopies.set(copyId, {
+      source_proposal_id: source.id,
+      expected_decision: expectedDecision,
+      cause_id: located.cause_id,
+      sub_topic_id: located.sub_topic_id,
+      assigned_to: callerId,
+      created_at: now,
+    });
+    return { kind: 'review', proposal_id: copyId };
+  }
+
+  // Duplicate-anchor guard: reject staging an anchor whose normalized
+  // external_ref already exists as an active anchor node or a staged
+  // (non-calibration-copy) anchor proposal in the same home sub-topic.
+  // Unresolvable, superseded, and rejected anchors do not block a
+  // replacement anchor.
+  private assertNoDuplicateAnchor(subTopicId: SubTopicId, ref: ExternalRef): void {
+    const targetKey = externalRefKey(ref);
+    for (const node of this.store.nodes.values()) {
+      if (node.kind !== 'anchor') continue;
+      if (node.status !== 'active') continue;
+      if (node.home_sub_topic_id !== subTopicId) continue;
+      if (externalRefKey(node.external_ref) === targetKey) {
+        throw new ServerError(
+          'invalid_input',
+          `anchor for ${targetKey} already exists in sub-topic ${subTopicId} (node ${node.id})`,
+        );
+      }
+    }
+    for (const proposal of this.store.proposals.values()) {
+      if (proposal.status !== 'staged') continue;
+      if (this.store.calibrationCopies.get(proposal.id)) continue;
+      if (proposal.payload.kind !== 'anchor') continue;
+      if (proposal.payload.home_sub_topic_id !== subTopicId) continue;
+      if (externalRefKey(proposal.payload.external_ref) === targetKey) {
+        throw new ServerError(
+          'invalid_input',
+          `anchor for ${targetKey} already exists in sub-topic ${subTopicId} (proposal ${proposal.id})`,
+        );
+      }
+    }
+  }
+
+  // Resolve the cause and optional sub-topic scope for any proposal
+  // kind (including curator-only kinds `sub_topic` and `change_of_home`).
+  private resolveProposalScope(proposal: Proposal): {
+    cause_id: CauseId;
+    sub_topic_id?: SubTopicId;
+  } | null {
+    switch (proposal.payload.kind) {
+      case 'anchor':
+      case 'excerpt':
+      case 'synthesis':
+      case 'open_question':
+        return {
+          cause_id: proposal.payload.cause_id,
+          sub_topic_id: proposal.payload.home_sub_topic_id,
+        };
+      case 'membership': {
+        const target = this.store.subTopics.get(proposal.payload.sub_topic_id);
+        if (!target) return null;
+        return { cause_id: target.cause_id, sub_topic_id: proposal.payload.sub_topic_id };
+      }
+      case 'supersedes': {
+        const fromNode = this.store.nodes.get(proposal.payload.from_node_id);
+        if (!fromNode) return null;
+        const home = this.store.subTopics.get(fromNode.home_sub_topic_id);
+        if (!home) return null;
+        return { cause_id: home.cause_id, sub_topic_id: fromNode.home_sub_topic_id };
+      }
+      case 'change_of_home': {
+        const target = this.store.subTopics.get(proposal.payload.new_home_sub_topic_id);
+        if (!target) return null;
+        return {
+          cause_id: target.cause_id,
+          sub_topic_id: proposal.payload.new_home_sub_topic_id,
+        };
+      }
+      case 'sub_topic':
+        return { cause_id: proposal.payload.cause_id };
+    }
+  }
+
+  // Check whether at least one valid active replacement node exists in
+  // the cause for a `supersedes` task. Assigning a `supersedes` slot
+  // when no active `to_node_id` exists would deadlock the holder under
+  // single-slot (they could neither call propose_supersedes nor propose
+  // a fresh replacement anchor off-slot).
+  private hasActiveSupersedesTarget(fromNodeId: NodeId, causeId: CauseId): boolean {
+    for (const node of this.store.nodes.values()) {
+      if (node.status !== 'active') continue;
+      if (node.id === fromNodeId) continue;
+      const home = this.store.subTopics.get(node.home_sub_topic_id);
+      if (!home || home.cause_id !== causeId) continue;
+      if (!this.supersedesWouldCycle(fromNodeId, node.id)) return true;
+    }
+    return false;
   }
 
   // Locate the (cause, sub-topic) for review-routing of a staged
@@ -1983,12 +2349,13 @@ export class Server {
           if (a.task.kind === 'review') priorReviewOffers += 1;
         }
         if ((priorReviewOffers + 1) % this.review.calibration_inject_every_n === 0) {
-          const calTask = this.drawCalibrationTask(
-            parsed.cause_id,
-            identity.id,
-            callerAssignmentsForTarget,
-          );
-          if (calTask) {
+          const calResult = this.store.transact(() => {
+            const calTask = this.drawCalibrationTask(
+              parsed.cause_id,
+              identity.id,
+              callerAssignmentsForTarget,
+            );
+            if (!calTask) return null;
             const now = this.clock.now();
             const assignment: Assignment = {
               id: this.idGen.assignmentId(),
@@ -2000,8 +2367,13 @@ export class Server {
               ...this.ttlStamp(now),
             };
             this.store.assignments.set(assignment.id, assignment);
-            return { status: 'assigned', assignment_id: assignment.id, task: calTask };
-          }
+            return {
+              status: 'assigned' as const,
+              assignment_id: assignment.id,
+              task: calTask,
+            };
+          });
+          if (calResult) return calResult;
         }
       }
 
@@ -2010,6 +2382,10 @@ export class Server {
         const task = this.frontierItemToTask(item);
         if (!task) continue;
         if (!wantedKinds.has(taskWorkKind(task))) continue;
+
+        if (task.kind === 'supersedes') {
+          if (!this.hasActiveSupersedesTarget(task.from_node_id, task.cause_id)) continue;
+        }
 
         // Conflict-of-interest: skip review tasks for the caller's
         // own proposals.
@@ -2150,7 +2526,10 @@ export class Server {
       // proposed or voted on, so this leaks nothing new. Same `reason`
       // and payload shape either way; only the prose differs.
       const hasStagedBacklogHere = [...this.store.proposals.values()].some(
-        (p) => p.status === 'staged' && this.reputationCauseFor(p) === parsed.cause_id,
+        (p) =>
+          p.status === 'staged' &&
+          !this.store.calibrationCopies.get(p.id) &&
+          this.reputationCauseFor(p) === parsed.cause_id,
       );
       const guidance = hasStagedBacklogHere
         ? 'No scheduled work is currently eligible for you in this cause right now — ' +
@@ -2220,9 +2599,11 @@ export class Server {
         content: parsed.content,
         external_ref: parsed.external_ref,
       };
-      // Assignment check before the (possibly external) verifier call,
-      // so a misdirected fulfillment fails fast without a wasted fetch.
+      // Assignment and duplicate-anchor checks before the (possibly
+      // external) verifier call, so a misdirected fulfillment or
+      // duplicate reference fails fast without a wasted fetch.
       const assignment = this.resolveProposalAssignment(identity.id, parsed.assignment_id, payload);
+      this.assertNoDuplicateAnchor(parsed.home_sub_topic_id, parsed.external_ref);
 
       const verified = await this.verifier
         .verifyExternalRef(parsed.external_ref)
@@ -2232,8 +2613,9 @@ export class Server {
       // a multi-second window in which the same slot may have been
       // fulfilled by a concurrent request (double-fulfillment would
       // double-credit assigned work) or lapsed (shadow win, scope
-      // close). Re-require the invariant the pre-fetch guard
-      // established before staging anything.
+      // close), or a duplicate anchor may have landed. Re-require the
+      // invariants the pre-fetch guard established before staging
+      // anything.
       const liveAssignment = assignment
         ? this.reconfirmAssignmentAfterAwait(assignment)
         : undefined;
@@ -2243,6 +2625,7 @@ export class Server {
       // without its verifiedRef breaks materialization; a fulfillment
       // without its proposal wedges the slot.
       return this.store.transact(() => {
+        this.assertNoDuplicateAnchor(parsed.home_sub_topic_id, parsed.external_ref);
         const now = this.clock.now();
         const proposal: Proposal = {
           id: this.idGen.proposalId(),
@@ -2684,6 +3067,8 @@ export class Server {
       const parsed = QueryProposalsInput.parse(input);
       const { identity } = resolveCaller(this.store, caller);
       const proposals = [...this.store.proposals.values()].filter((p) => {
+        const calCopy = this.store.calibrationCopies.get(p.id);
+        if (calCopy && calCopy.assigned_to !== identity.id) return false;
         if (parsed.status && p.status !== parsed.status) return false;
         if (parsed.assigned_to_me) {
           // assigned_to_me is true when there exists an assignment
@@ -2791,19 +3176,22 @@ export class Server {
       if (!proposal) {
         throw new ServerError('not_found', `proposal not found: ${parsed.proposal_id}`);
       }
-      // Two valid voting paths: (a) staged proposals — the regular
-      // review path that drives convergence; (b) accepted proposals
-      // reached via assignment — the calibration path, which scores
-      // the reviewer against ground truth without re-resolving a
-      // proposal that is already settled. The assignment_id requirement
-      // on (b) is what tells the system the reviewer received this
-      // item via the calibration injection seam in request_assignment;
-      // a contributor-initiated cast_review_vote on an already-accepted
-      // proposal has no defined semantics (it cannot move convergence,
-      // and treating it as calibration would let a reviewer farm rep
-      // by self-selecting easy already-accepted items).
-      const isCalibration = proposal.status === 'accepted' && parsed.assignment_id !== undefined;
-      if (!isCalibration && proposal.status !== 'staged') {
+      // Calibration v2 staged copy check runs FIRST so synthetic
+      // calibration copies are isolated to their assignee, scored
+      // against `expected_decision`, and retired without ever touching
+      // convergence or materializing a node.
+      const calCopy = this.store.calibrationCopies.get(proposal.id);
+      if (calCopy !== undefined && calCopy.assigned_to !== identity.id) {
+        throw new ServerError('not_found', `proposal not found: ${parsed.proposal_id}`);
+      }
+      // Three valid voting paths: (a) Calibration v2 staged copy
+      // assigned to this reviewer; (b) staged proposals — the regular
+      // review path that drives convergence; (c) v0 accepted proposals
+      // reached via assignment — the legacy calibration path.
+      const isCalibrationV2 = calCopy !== undefined;
+      const isCalibrationV0 =
+        !isCalibrationV2 && proposal.status === 'accepted' && parsed.assignment_id !== undefined;
+      if (!isCalibrationV0 && proposal.status !== 'staged') {
         throw new ServerError(
           'invalid_state',
           `cannot vote on proposal in status ${proposal.status}`,
@@ -2915,7 +3303,31 @@ export class Server {
           }
         }
 
-        if (isCalibration) {
+        if (isCalibrationV2 && calCopy !== undefined) {
+          if (parsed.decision !== 'revise') {
+            const passed = parsed.decision === calCopy.expected_decision;
+            const delta = passed
+              ? this.review.calibration_pass_gain
+              : -this.review.calibration_fail_loss;
+            this.bumpReputation(identity.id, calCopy.cause_id, calCopy.sub_topic_id, delta);
+            this.bumpCalibrationRecord(
+              identity.id,
+              calCopy.cause_id,
+              calCopy.sub_topic_id,
+              passed ? 'pass' : 'fail',
+            );
+          }
+          // Retire the synthetic calibration copy so it leaves `staged`
+          // without ever materializing a node or entering the graph.
+          this.store.proposals.set(proposal.id, {
+            ...proposal,
+            status: 'unresolved-archived',
+            updated_at: now,
+          });
+          return { vote_id: vote.id };
+        }
+
+        if (isCalibrationV0) {
           // Calibration scoring against ground truth. The proposal
           // survived to acceptance in validated history, so the
           // expected vote is `accept`. PRD §Calibration batches:
@@ -3034,6 +3446,101 @@ export class Server {
     },
   };
 
+  // Self-service account management for an authenticated caller
+  // (profile summary, display-name update, credential self-revocation).
+  // Never returns `secret_hash`.
+  readonly account = {
+    getProfile: async (caller: Caller): Promise<AccountProfile> => {
+      const { identity } = resolveCaller(this.store, caller);
+      const credentials: AccountCredentialSummary[] = [];
+      for (const c of this.store.agentCredentials.values()) {
+        if (c.identity_id !== identity.id) continue;
+        credentials.push({
+          id: c.id,
+          label: c.label,
+          status: c.status,
+          created_at: c.created_at,
+          is_current:
+            caller.agent_credential_id !== undefined && c.id === caller.agent_credential_id,
+        });
+      }
+      credentials.sort((a, b) => {
+        if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
+        return a.id.localeCompare(b.id);
+      });
+      return {
+        identity: {
+          id: identity.id,
+          display_name: identity.display_name,
+          status: identity.status,
+          attestation_level: identity.attestation_level,
+          identity_provider: identity.identity_provider,
+          role: identity.role,
+          created_at: identity.created_at,
+        },
+        credentials,
+      };
+    },
+
+    updateDisplayName: async (
+      caller: Caller,
+      input: { display_name: string },
+    ): Promise<AccountIdentitySummary> => {
+      const { identity } = resolveCaller(this.store, caller);
+      if (typeof input?.display_name !== 'string') {
+        throw new ServerError('invalid_input', 'display_name must be a string');
+      }
+      const trimmed = input.display_name.trim();
+      if (trimmed.length < 1 || trimmed.length > 100) {
+        throw new ServerError(
+          'invalid_input',
+          'display_name must be between 1 and 100 characters after trimming',
+        );
+      }
+      const updated: Identity = { ...identity, display_name: trimmed };
+      this.store.identities.set(identity.id, updated);
+      return {
+        id: updated.id,
+        display_name: updated.display_name,
+        status: updated.status,
+        attestation_level: updated.attestation_level,
+        identity_provider: updated.identity_provider,
+        role: updated.role,
+        created_at: updated.created_at,
+      };
+    },
+
+    revokeCredential: async (
+      caller: Caller,
+      input: { credential_id: AgentCredentialId },
+    ): Promise<{
+      credential_id: AgentCredentialId;
+      status: PrincipalStatus;
+      changed: boolean;
+    }> => {
+      const { identity } = resolveCaller(this.store, caller);
+      const cred = this.store.agentCredentials.get(input.credential_id);
+      if (!cred) {
+        throw new ServerError('not_found', `agent credential not found: ${input.credential_id}`);
+      }
+      if (cred.identity_id !== identity.id) {
+        throw new ServerError(
+          'permission_denied',
+          `agent credential ${input.credential_id} does not belong to ${identity.id}`,
+        );
+      }
+      return this.store.transact(() => {
+        if (cred.status === 'revoked') {
+          this.store.agentCredentialSecrets.delete(cred.secret_hash);
+          return { credential_id: cred.id, status: 'revoked' as const, changed: false };
+        }
+        this.store.agentCredentials.set(cred.id, { ...cred, status: 'revoked' });
+        this.store.agentCredentialSecrets.delete(cred.secret_hash);
+        return { credential_id: cred.id, status: 'revoked' as const, changed: true };
+      });
+    },
+  };
+
   // PRD §Read-path tools and resources: the *resources* surface (passive
   // browsing) — `cause://`, `sub-topic://{id}`, `node://{id}`,
   // `subgraph://{sub-topic-id}`. The MCP-side registration lives in
@@ -3051,13 +3558,83 @@ export class Server {
     // same reason (the home view shows contribution targets, not
     // queue state). Stable order (created_at, then id) keeps replay
     // determinism intact for testbed runs that observe this surface.
-    getCauseDirectory: async (caller: Caller): Promise<CauseDirectory> => {
+    getCauseDirectory: async (
+      caller: Caller,
+      options?: { include_stats?: boolean },
+    ): Promise<CauseDirectory> => {
       resolveCaller(this.store, caller);
       const causes = [...this.store.causes.values()].filter((c) => c.status === 'active');
       causes.sort((a, b) => {
         if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
         return a.id.localeCompare(b.id);
       });
+
+      const includeStats = options?.include_stats === true;
+      interface CauseAccumulator {
+        active_nodes: number;
+        staged_proposals: number;
+        contributors: Set<IdentityId>;
+        last_activity_at?: Timestamp;
+      }
+      const statsByCause = new Map<CauseId, CauseAccumulator>();
+
+      if (includeStats) {
+        // Pre-aggregate per-cause stats in a single pass over the store.
+        const subTopicToCause = new Map<SubTopicId, CauseId>();
+        for (const st of this.store.subTopics.values()) {
+          subTopicToCause.set(st.id, st.cause_id);
+        }
+        const getAcc = (causeId: CauseId): CauseAccumulator => {
+          let acc = statsByCause.get(causeId);
+          if (!acc) {
+            acc = { active_nodes: 0, staged_proposals: 0, contributors: new Set() };
+            statsByCause.set(causeId, acc);
+          }
+          return acc;
+        };
+        const bumpActivity = (acc: CauseAccumulator, ts: Timestamp): void => {
+          if (acc.last_activity_at === undefined || ts > acc.last_activity_at) {
+            acc.last_activity_at = ts;
+          }
+        };
+
+        for (const n of this.store.nodes.values()) {
+          const cid = subTopicToCause.get(n.home_sub_topic_id);
+          if (!cid) continue;
+          const acc = getAcc(cid);
+          if (n.status === 'active') {
+            acc.active_nodes += 1;
+          }
+          acc.contributors.add(n.created_by);
+          bumpActivity(acc, n.updated_at);
+          bumpActivity(acc, n.created_at);
+        }
+
+        const proposalCauseMap = new Map<ProposalId, CauseId>();
+        for (const p of this.store.proposals.values()) {
+          if (this.store.calibrationCopies.get(p.id)) continue;
+          const scope = this.resolveProposalScope(p);
+          if (!scope) continue;
+          proposalCauseMap.set(p.id, scope.cause_id);
+          const acc = getAcc(scope.cause_id);
+          if (p.status === 'staged') {
+            acc.staged_proposals += 1;
+          }
+          acc.contributors.add(p.proposer_id);
+          bumpActivity(acc, p.updated_at);
+          bumpActivity(acc, p.created_at);
+        }
+
+        for (const v of this.store.reviewVotes.values()) {
+          if (this.store.calibrationCopies.get(v.proposal_id)) continue;
+          const cid = proposalCauseMap.get(v.proposal_id);
+          if (!cid) continue;
+          const acc = getAcc(cid);
+          acc.contributors.add(v.reviewer_id);
+          bumpActivity(acc, v.created_at);
+        }
+      }
+
       const out: CauseDirectory = {
         causes: causes.map((cause) => {
           const subTopics = [...this.store.subTopics.values()].filter(
@@ -3067,7 +3644,19 @@ export class Server {
             if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
             return a.id.localeCompare(b.id);
           });
-          return { cause, sub_topics: subTopics };
+          if (!includeStats) {
+            return { cause, sub_topics: subTopics };
+          }
+          const acc = statsByCause.get(cause.id);
+          const stats: CauseStats = {
+            active_nodes: acc?.active_nodes ?? 0,
+            staged_proposals: acc?.staged_proposals ?? 0,
+            contributors: acc?.contributors.size ?? 0,
+            ...(acc?.last_activity_at !== undefined
+              ? { last_activity_at: acc.last_activity_at }
+              : {}),
+          };
+          return { cause, sub_topics: subTopics, stats };
         }),
       };
       return out;
@@ -3105,6 +3694,7 @@ export class Server {
       let stagedProposals = 0;
       for (const p of this.store.proposals.values()) {
         if (p.status !== 'staged') continue;
+        if (this.store.calibrationCopies.get(p.id)) continue;
         const located = this.locateProposalForReview(p);
         if (located && located.sub_topic_id === subTopicId) stagedProposals += 1;
       }
@@ -3160,7 +3750,28 @@ export class Server {
         if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
         return a.id.localeCompare(b.id);
       });
-      return { node, edges, neighbors };
+      const proposerDisplayName = this.store.identities.get(node.created_by)?.display_name;
+      const homeSubTopic = this.store.subTopics.get(node.home_sub_topic_id);
+      const cause = homeSubTopic ? this.store.causes.get(homeSubTopic.cause_id) : undefined;
+      const neighborProposerNames: Record<string, string> = {};
+      for (const neighbor of neighbors) {
+        const name = this.store.identities.get(neighbor.created_by)?.display_name;
+        if (name !== undefined) {
+          neighborProposerNames[neighbor.created_by] = name;
+        }
+      }
+      return {
+        node,
+        edges,
+        neighbors,
+        ...(proposerDisplayName !== undefined
+          ? { proposer_display_name: proposerDisplayName }
+          : {}),
+        ...(homeSubTopic !== undefined ? { home_sub_topic_name: homeSubTopic.name } : {}),
+        ...(homeSubTopic !== undefined ? { cause_id: homeSubTopic.cause_id } : {}),
+        ...(cause !== undefined ? { cause_name: cause.name } : {}),
+        neighbor_proposer_names: neighborProposerNames,
+      };
     },
 
     // `subgraph://{sub-topic-id}` — active subgraph scoped to the
@@ -3244,10 +3855,14 @@ export class Server {
       for (const r of this.store.reputations.values()) {
         if (r.identity_id !== identity.id) continue;
         const decayed = this.decayedReputation(r, now);
+        const causeName = this.store.causes.get(r.cause_id)?.name;
+        const subTopicName = this.store.subTopics.get(r.sub_topic_id)?.name;
         entries.push({
           cause_id: r.cause_id,
           sub_topic_id: r.sub_topic_id,
           tier: this.tierFor(decayed.demonstrated, decayed.recent),
+          ...(causeName !== undefined ? { cause_name: causeName } : {}),
+          ...(subTopicName !== undefined ? { sub_topic_name: subTopicName } : {}),
         });
       }
       // Stable order: cause_id, then sub_topic_id alphabetical. Same
@@ -3412,33 +4027,36 @@ export class Server {
 
       const toCitation = (n: Node): ManuscriptCitation => {
         const parents = derivesParentsByChild.get(n.id) ?? [];
+        const proposerDisplayName = this.store.identities.get(n.created_by)?.display_name;
+        const common = {
+          node_id: n.id,
+          content: n.content,
+          parent_node_ids: parents,
+          proposer_id: n.created_by,
+          ...(proposerDisplayName !== undefined
+            ? { proposer_display_name: proposerDisplayName }
+            : {}),
+          created_at: n.created_at,
+        };
         if (n.kind === 'anchor') {
           return {
-            node_id: n.id,
+            ...common,
             kind: 'anchor',
-            content: n.content,
             external_ref: n.external_ref,
             content_hash: n.content_hash,
-            parent_node_ids: parents,
-            proposer_id: n.created_by,
+            ...(n.source_metadata !== undefined ? { source_metadata: n.source_metadata } : {}),
           };
         }
         if (n.kind === 'excerpt') {
           return {
-            node_id: n.id,
+            ...common,
             kind: 'excerpt',
-            content: n.content,
             quoted_span: n.quoted_span,
-            parent_node_ids: parents,
-            proposer_id: n.created_by,
           };
         }
         return {
-          node_id: n.id,
+          ...common,
           kind: n.kind,
-          content: n.content,
-          parent_node_ids: parents,
-          proposer_id: n.created_by,
         };
       };
 
@@ -3555,6 +4173,208 @@ export class Server {
       return { sub_topic: subTopic, cause, sections, contributors };
     },
 
+    // Detailed read-path view of a single proposal, including hydrated
+    // source metadata, votes with display names, and referenced parent
+    // nodes. Calibration copies are strictly hidden (`not_found`) so
+    // ground truth is never exposed on the public web.
+    getProposalDetail: async (caller: Caller, proposalId: ProposalId): Promise<ProposalDetail> => {
+      resolveCaller(this.store, caller);
+      if (this.store.calibrationCopies.get(proposalId)) {
+        throw new ServerError('not_found', `proposal not found: ${proposalId}`);
+      }
+      const raw = this.store.proposals.get(proposalId);
+      if (!raw) {
+        throw new ServerError('not_found', `proposal not found: ${proposalId}`);
+      }
+      const proposal = this.projectSourceMetadata(this.projectStratificationFlag(raw));
+      const scope = this.resolveProposalScope(raw);
+      if (!scope) {
+        throw new ServerError(
+          'invalid_state',
+          `proposal ${proposalId} references missing cause or sub-topic`,
+        );
+      }
+      const cause = this.store.causes.get(scope.cause_id);
+      if (!cause) {
+        throw new ServerError(
+          'invalid_state',
+          `proposal ${proposalId} references missing cause ${scope.cause_id}`,
+        );
+      }
+      const subTopic =
+        scope.sub_topic_id !== undefined ? this.store.subTopics.get(scope.sub_topic_id) : undefined;
+      const proposerDisplayName =
+        this.store.identities.get(raw.proposer_id)?.display_name ?? raw.proposer_id;
+      const sourceMetadata = this.store.verifiedRefs.get(proposalId)?.metadata;
+
+      const votes: ProposalVoteView[] = [];
+      for (const v of this.store.reviewVotes.values()) {
+        if (v.proposal_id !== proposalId) continue;
+        votes.push({
+          reviewer_id: v.reviewer_id,
+          reviewer_display_name:
+            this.store.identities.get(v.reviewer_id)?.display_name ?? v.reviewer_id,
+          decision: v.decision,
+          rationale: v.rationale,
+          created_at: v.created_at,
+        });
+      }
+      votes.sort((a, b) => {
+        if (a.created_at !== b.created_at) return a.created_at.localeCompare(b.created_at);
+        return a.reviewer_id.localeCompare(b.reviewer_id);
+      });
+
+      const parentIds: NodeId[] = [];
+      switch (raw.payload.kind) {
+        case 'excerpt':
+          parentIds.push(raw.payload.parent_anchor_id);
+          break;
+        case 'synthesis':
+        case 'open_question':
+          parentIds.push(...raw.payload.parent_ids);
+          break;
+        case 'supersedes':
+          parentIds.push(raw.payload.from_node_id, raw.payload.to_node_id);
+          break;
+        case 'membership':
+        case 'change_of_home':
+          parentIds.push(raw.payload.node_id);
+          break;
+        case 'anchor':
+        case 'sub_topic':
+          break;
+      }
+      const seenParents = new Set<NodeId>();
+      const parentNodes: Node[] = [];
+      for (const pid of parentIds) {
+        if (seenParents.has(pid)) continue;
+        seenParents.add(pid);
+        const node = this.store.nodes.get(pid);
+        if (node) parentNodes.push(node);
+      }
+
+      return {
+        proposal,
+        proposer_display_name: proposerDisplayName,
+        cause_id: cause.id,
+        cause_name: cause.name,
+        ...(scope.sub_topic_id !== undefined ? { sub_topic_id: scope.sub_topic_id } : {}),
+        ...(subTopic !== undefined ? { sub_topic_name: subTopic.name } : {}),
+        ...(sourceMetadata !== undefined ? { source_metadata: sourceMetadata } : {}),
+        votes,
+        parent_nodes: parentNodes,
+      };
+    },
+
+    // Chronological (newest-first) activity feed across accepted nodes,
+    // staged proposals, and resolved non-node-materializing proposals.
+    // Excludes calibration copies by construction.
+    getActivityFeed: async (
+      caller: Caller,
+      options?: { sub_topic_id?: SubTopicId; limit?: number },
+    ): Promise<ActivityFeed> => {
+      resolveCaller(this.store, caller);
+      const filterSubTopicId = options?.sub_topic_id;
+      const limit = options?.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : 50;
+      const entries: ActivityEntry[] = [];
+
+      for (const node of this.store.nodes.values()) {
+        if (
+          filterSubTopicId !== undefined &&
+          node.home_sub_topic_id !== filterSubTopicId &&
+          !node.scope_memberships.includes(filterSubTopicId)
+        ) {
+          continue;
+        }
+        const home = this.store.subTopics.get(node.home_sub_topic_id);
+        if (!home) continue;
+        const cause = this.store.causes.get(home.cause_id);
+        if (!cause) continue;
+        const actorName =
+          this.store.identities.get(node.created_by)?.display_name ?? node.created_by;
+        entries.push({
+          kind: 'node_accepted',
+          id: node.id,
+          node_kind: node.kind,
+          summary: summarizeText(node.content),
+          cause_id: cause.id,
+          cause_name: cause.name,
+          sub_topic_id: home.id,
+          sub_topic_name: home.name,
+          actor_id: node.created_by,
+          actor_display_name: actorName,
+          timestamp: node.created_at,
+        });
+      }
+
+      for (const p of this.store.proposals.values()) {
+        if (this.store.calibrationCopies.get(p.id)) continue;
+        const scope = this.resolveProposalScope(p);
+        if (!scope) continue;
+        if (filterSubTopicId !== undefined && scope.sub_topic_id !== filterSubTopicId) {
+          continue;
+        }
+        const cause = this.store.causes.get(scope.cause_id);
+        if (!cause) continue;
+        const subTopic =
+          scope.sub_topic_id !== undefined
+            ? this.store.subTopics.get(scope.sub_topic_id)
+            : undefined;
+        const actorName = this.store.identities.get(p.proposer_id)?.display_name ?? p.proposer_id;
+        const summary = summarizeProposalPayload(p.payload);
+
+        if (p.status === 'staged') {
+          entries.push({
+            kind: 'proposal_staged',
+            id: p.id,
+            proposal_kind: p.payload.kind,
+            summary,
+            cause_id: cause.id,
+            cause_name: cause.name,
+            ...(scope.sub_topic_id !== undefined ? { sub_topic_id: scope.sub_topic_id } : {}),
+            ...(subTopic !== undefined ? { sub_topic_name: subTopic.name } : {}),
+            actor_id: p.proposer_id,
+            actor_display_name: actorName,
+            timestamp: p.created_at,
+          });
+        } else {
+          // Proposals whose acceptance materialized a node are already
+          // represented by their `node_accepted` entry; emit
+          // `proposal_resolved` for rejected/archived proposals and
+          // non-node-creating acceptances (supersedes, membership,
+          // change_of_home, sub_topic).
+          const materializedNode =
+            p.status === 'accepted' &&
+            (p.payload.kind === 'anchor' ||
+              p.payload.kind === 'excerpt' ||
+              p.payload.kind === 'synthesis' ||
+              p.payload.kind === 'open_question');
+          if (!materializedNode) {
+            entries.push({
+              kind: 'proposal_resolved',
+              id: p.id,
+              proposal_kind: p.payload.kind,
+              summary: `[${p.status}] ${summary}`,
+              cause_id: cause.id,
+              cause_name: cause.name,
+              ...(scope.sub_topic_id !== undefined ? { sub_topic_id: scope.sub_topic_id } : {}),
+              ...(subTopic !== undefined ? { sub_topic_name: subTopic.name } : {}),
+              actor_id: p.proposer_id,
+              actor_display_name: actorName,
+              timestamp: p.updated_at,
+            });
+          }
+        }
+      }
+
+      entries.sort((a, b) => {
+        if (a.timestamp !== b.timestamp) return b.timestamp.localeCompare(a.timestamp);
+        if (a.id !== b.id) return a.id.localeCompare(b.id);
+        return a.kind.localeCompare(b.kind);
+      });
+      return { entries: entries.slice(0, limit) };
+    },
+
     // ── Curator-only read projections (slice 7b) ────────────────────
     // The web tier's curator console (PRD §Curator console) reads
     // through these. Each re-resolves the caller from the store on
@@ -3589,6 +4409,7 @@ export class Server {
       const proposals: Proposal[] = [];
       for (const proposal of this.store.proposals.values()) {
         if (proposal.status !== 'staged') continue;
+        if (this.store.calibrationCopies.get(proposal.id)) continue;
         if (filterCause !== undefined) {
           const route = this.locateProposalForReview(proposal);
           if (!route || route.cause_id !== filterCause) continue;
@@ -3746,6 +4567,9 @@ export class Server {
     // kind, or neither for in-place mutations (membership, supersedes,
     // change_of_home).
     acceptProposal: (proposalId: ProposalId): { node_id?: NodeId; sub_topic_id?: SubTopicId } => {
+      if (this.store.calibrationCopies.get(proposalId)) {
+        throw new ServerError('invalid_state', `cannot accept calibration copy: ${proposalId}`);
+      }
       const proposal = this.store.proposals.get(proposalId);
       if (!proposal) {
         throw new ServerError('not_found', `proposal not found: ${proposalId}`);
@@ -3775,6 +4599,9 @@ export class Server {
     // `change_of_home`-style in-place kinds resolve through their own
     // curator seams, not here.
     rejectProposal: (proposalId: ProposalId): void => {
+      if (this.store.calibrationCopies.get(proposalId)) {
+        throw new ServerError('invalid_state', `cannot reject calibration copy: ${proposalId}`);
+      }
       const proposal = this.store.proposals.get(proposalId);
       if (!proposal) {
         throw new ServerError('not_found', `proposal not found: ${proposalId}`);
@@ -3819,6 +4646,9 @@ export class Server {
       rejects: number;
       revises: number;
     } => {
+      if (this.store.calibrationCopies.get(proposalId)) {
+        throw new ServerError('invalid_state', `cannot escalate calibration copy: ${proposalId}`);
+      }
       const proposal = this.store.proposals.get(proposalId);
       if (!proposal) {
         throw new ServerError('not_found', `proposal not found: ${proposalId}`);
@@ -3911,6 +4741,7 @@ export class Server {
       const perProposal = new Map<ProposalId, { reviewers: IdentityId[]; cause_id: CauseId }>();
       for (const v of this.store.reviewVotes.values()) {
         if (new Date(v.created_at).getTime() < cutoffMs) continue;
+        if (this.store.calibrationCopies.get(v.proposal_id)) continue;
         const p = this.store.proposals.get(v.proposal_id);
         if (!p) continue;
         const located = this.locateProposalForReview(p);
@@ -4023,6 +4854,7 @@ export class Server {
       const archived: ProposalId[] = [];
       for (const proposal of this.store.proposals.values()) {
         if (proposal.status !== 'staged') continue;
+        if (this.store.calibrationCopies.get(proposal.id)) continue;
         const latest = latestVoteAt.get(proposal.id);
         if (latest === undefined) continue; // unstarted: not divergent
         if (latest > cutoffMs) continue; // recent activity: not stale
@@ -4676,6 +5508,7 @@ export class Server {
     type EncounterDecision = 'accept' | 'reject';
     const reviewerEncounters = new Map<IdentityId, Map<ProposalId, EncounterDecision>>();
     for (const v of this.store.reviewVotes.values()) {
+      if (this.store.calibrationCopies.get(v.proposal_id)) continue;
       const proposal = this.store.proposals.get(v.proposal_id);
       if (!proposal) continue;
       const route = this.locateProposalForReview(proposal);

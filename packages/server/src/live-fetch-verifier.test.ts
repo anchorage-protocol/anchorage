@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ExternalRef } from '@anchorage/contracts';
 import { describe, expect, it } from 'vitest';
 import { ServerError } from './errors.js';
@@ -6,7 +7,7 @@ import {
   type VerifierFetch,
   type VerifierResponse,
 } from './live-fetch-verifier.js';
-import { TransientFetchError } from './verifier.js';
+import { normalizeForSpanMatch, TransientFetchError } from './verifier.js';
 
 // Unit tests for LiveFetchVerifier (`live-fetch-verifier.ts`). The
 // verifier is the production-side implementation of the PRD §Verification
@@ -409,6 +410,511 @@ describe('LiveFetchVerifier.verifySpan', () => {
     await v.verifyExternalRef(DOI_REF);
     await v.verifySpan(DOI_REF, {
       text: 'The cohort showed significant reduction in recurrence',
+      offset: 0,
+    });
+  });
+});
+
+describe('LiveFetchVerifier bounded LRU caches', () => {
+  const makePmidRef = (id: string): ExternalRef => ({ kind: 'pmid', value: id });
+  const makeAbstract = (id: string): string =>
+    `1. J Test. 2025;1(1):1-2.\n\nTitle ${id}.\n\nAuthor A.\n\nAbstract body for paper ${id}.\n\nPMID: ${id}`;
+
+  it('validates max_cache_entries is a positive integer when provided', () => {
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new LiveFetchVerifier({ max_cache_entries: invalid })).toThrow(RangeError);
+    }
+  });
+
+  it('evicts the least-recently-used canonical source entry when max_cache_entries is exceeded', async () => {
+    const { fetch, calls } = stubFetch([
+      { match: (u) => u.includes('id=1001'), response: ok(makeAbstract('1001')) },
+      { match: (u) => u.includes('id=1002'), response: ok(makeAbstract('1002')) },
+      { match: (u) => u.includes('id=1003'), response: ok(makeAbstract('1003')) },
+    ]);
+    const v = new LiveFetchVerifier({ fetch, max_cache_entries: 2 });
+
+    await v.verifyExternalRef(makePmidRef('1001'));
+    await v.verifyExternalRef(makePmidRef('1002'));
+    await v.verifyExternalRef(makePmidRef('1003')); // evicts 1001
+    expect(calls).toHaveLength(3);
+
+    // 1002 and 1003 are still cached -> zero new fetches.
+    await v.verifySpan(makePmidRef('1002'), { text: 'Abstract body for paper 1002', offset: 0 });
+    await v.verifySpan(makePmidRef('1003'), { text: 'Abstract body for paper 1003', offset: 0 });
+    expect(calls).toHaveLength(3);
+
+    // 1001 was evicted -> triggers a fresh fetch.
+    await v.verifySpan(makePmidRef('1001'), { text: 'Abstract body for paper 1001', offset: 0 });
+    expect(calls).toHaveLength(4);
+  });
+
+  it('promotes an entry to most-recently-used on cache hit so it survives eviction', async () => {
+    const { fetch, calls } = stubFetch([
+      { match: (u) => u.includes('id=2001'), response: ok(makeAbstract('2001')) },
+      { match: (u) => u.includes('id=2002'), response: ok(makeAbstract('2002')) },
+      { match: (u) => u.includes('id=2003'), response: ok(makeAbstract('2003')) },
+    ]);
+    const v = new LiveFetchVerifier({ fetch, max_cache_entries: 2 });
+
+    await v.verifyExternalRef(makePmidRef('2001'));
+    await v.verifyExternalRef(makePmidRef('2002'));
+    // Hit 2001 -> promotes 2001 ahead of 2002.
+    await v.verifySpan(makePmidRef('2001'), { text: 'Abstract body for paper 2001', offset: 0 });
+    expect(calls).toHaveLength(2);
+
+    // Inserting 2003 evicts 2002 (now least-recently-used), keeping 2001 and 2003.
+    await v.verifyExternalRef(makePmidRef('2003'));
+    expect(calls).toHaveLength(3);
+
+    // 2001 is still cached -> no fetch.
+    await v.verifySpan(makePmidRef('2001'), { text: 'Abstract body for paper 2001', offset: 0 });
+    expect(calls).toHaveLength(3);
+
+    // 2002 was evicted -> requires a fresh fetch.
+    await v.verifySpan(makePmidRef('2002'), { text: 'Abstract body for paper 2002', offset: 0 });
+    expect(calls).toHaveLength(4);
+  });
+
+  it('enforces LRU eviction and promotion on the Europe PMC full-text cache', async () => {
+    const { fetch, calls } = stubFetch([
+      { match: (u) => u.includes('id=3001'), response: ok(makeAbstract('3001')) },
+      { match: (u) => u.includes('id=3002'), response: ok(makeAbstract('3002')) },
+      { match: (u) => u.includes('id=3003'), response: ok(makeAbstract('3003')) },
+      {
+        match: (u) => u.includes('/search?') && u.includes('3001'),
+        response: ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC3001' }] } }),
+      },
+      {
+        match: (u) => u.includes('/search?') && u.includes('3002'),
+        response: ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC3002' }] } }),
+      },
+      {
+        match: (u) => u.includes('/search?') && u.includes('3003'),
+        response: ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC3003' }] } }),
+      },
+      {
+        match: (u) => u.endsWith('/PMC3001/fullTextXML'),
+        response: ok('<article><body><p>Full text alpha 3001.</p></body></article>'),
+      },
+      {
+        match: (u) => u.endsWith('/PMC3002/fullTextXML'),
+        response: ok('<article><body><p>Full text beta 3002.</p></body></article>'),
+      },
+      {
+        match: (u) => u.endsWith('/PMC3003/fullTextXML'),
+        response: ok('<article><body><p>Full text gamma 3003.</p></body></article>'),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch, max_cache_entries: 2 });
+
+    // Populate fullTextCache with 3001 and 3002.
+    await v.verifySpan(makePmidRef('3001'), { text: 'Full text alpha 3001', offset: 0 });
+    await v.verifySpan(makePmidRef('3002'), { text: 'Full text beta 3002', offset: 0 });
+    // Promote 3001 in both caches.
+    await v.verifySpan(makePmidRef('3001'), { text: 'Full text alpha 3001', offset: 0 });
+    // Insert 3003 -> evicts 3002 from fullTextCache.
+    await v.verifySpan(makePmidRef('3003'), { text: 'Full text gamma 3003', offset: 0 });
+
+    const europePmcCallsBefore = calls.filter((c) => c.url.includes('europepmc')).length;
+    expect(europePmcCallsBefore).toBe(6); // 2 calls (search + XML) per distinct ref
+
+    // 3001 is still in fullTextCache -> zero new Europe PMC calls.
+    await v.verifySpan(makePmidRef('3001'), { text: 'Full text alpha 3001', offset: 0 });
+    expect(calls.filter((c) => c.url.includes('europepmc')).length).toBe(6);
+
+    // 3002 was evicted -> re-fetches Europe PMC search + fullTextXML.
+    await v.verifySpan(makePmidRef('3002'), { text: 'Full text beta 3002', offset: 0 });
+    expect(calls.filter((c) => c.url.includes('europepmc')).length).toBe(8);
+  });
+});
+
+describe('LiveFetchVerifier Europe PMC Open Access full-text fallback', () => {
+  const EPMC_SEARCH_PREFIX = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?';
+  const EPMC_FULLTEXT_XML = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<article><body><sec><title>Results</title>',
+    '<p>Among 180 stage III patients, 3-year recurrence-free survival was 86.4% in the ctDNA-negative arm.</p>',
+    '<p>Subgroup analysis confirmed benefit in older adults across all participating sites.</p>',
+    '</sec></body></article>',
+  ].join('');
+
+  it('matches a PMID span from Europe PMC OA fullTextXML when abstract misses, and caches it', async () => {
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX),
+        response: ok({
+          resultList: {
+            result: [{ id: '40010001', isOpenAccess: 'Y', pmcid: 'PMC9876543' }],
+          },
+        }),
+      },
+      {
+        match: (u) =>
+          u === 'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9876543/fullTextXML',
+        response: ok(EPMC_FULLTEXT_XML),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(PMID_REF);
+    expect(calls).toHaveLength(1); // verifyExternalRef never hits Europe PMC
+
+    await v.verifySpan(PMID_REF, {
+      text: '3-year recurrence-free survival was 86.4% in the ctDNA-negative arm',
+      offset: 0,
+    });
+    expect(calls).toHaveLength(3); // efetch + Europe PMC search + fullTextXML
+
+    const searchCall = calls[1]!;
+    const searchParams = new URL(searchCall.url).searchParams;
+    expect(searchParams.get('query')).toBe('EXT_ID:40010001 AND SRC:MED');
+    expect(searchParams.get('format')).toBe('json');
+    expect(searchParams.get('resultType')).toBe('lite');
+    expect(searchCall.init?.headers?.['User-Agent']).toMatch(/anchorage/);
+
+    const xmlCall = calls[2]!;
+    expect(xmlCall.url).toBe(
+      'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9876543/fullTextXML',
+    );
+    expect(xmlCall.init?.headers?.['User-Agent']).toMatch(/anchorage/);
+
+    // Second span from the same paper hits fullTextCache with zero extra fetches.
+    await v.verifySpan(PMID_REF, {
+      text: 'Subgroup analysis confirmed benefit in older adults across all participating sites',
+      offset: 0,
+    });
+    expect(calls).toHaveLength(3);
+
+    // A span absent from both abstract and OA full text still fails with a clear message
+    // and zero extra fetches.
+    await expect(
+      v.verifySpan(PMID_REF, { text: 'fabrications absent from paper', offset: 0 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: expect.stringMatching(/abstract or Open Access full text.*pmid:40010001/),
+    });
+    expect(calls).toHaveLength(3);
+  });
+
+  it('matches a DOI span from Europe PMC OA fullTextXML when Crossref has no abstract', async () => {
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://api.crossref.org/'),
+        response: ok({ message: { title: ['Title-only Crossref paper'] } }),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX),
+        response: ok({
+          resultList: {
+            result: [{ isOpenAccess: 'Y', pmcid: 'PMC7654321' }],
+          },
+        }),
+      },
+      {
+        match: (u) =>
+          u === 'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC7654321/fullTextXML',
+        response: ok(EPMC_FULLTEXT_XML),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(DOI_REF);
+    await v.verifySpan(DOI_REF, {
+      text: 'Among 180 stage III patients, 3-year recurrence-free survival was 86.4%',
+      offset: 0,
+    });
+
+    const searchCall = calls[1]!;
+    const searchParams = new URL(searchCall.url).searchParams;
+    expect(searchParams.get('query')).toBe('DOI:"10.1234/example"');
+    expect(searchParams.get('format')).toBe('json');
+    expect(searchParams.get('resultType')).toBe('lite');
+    expect(calls).toHaveLength(3);
+  });
+
+  it('negatively caches non-OA papers (isOpenAccess=N or missing pmcid) and throws invalid_input', async () => {
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX) && u.includes('40010001'),
+        response: ok({
+          resultList: {
+            result: [{ isOpenAccess: 'N', pmcid: 'PMC1111111' }],
+          },
+        }),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX) && u.includes('40010002'),
+        response: ok({
+          resultList: {
+            result: [{ isOpenAccess: 'Y' }],
+          },
+        }),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch });
+
+    // Case 1: isOpenAccess === 'N' -> never fetches fullTextXML, negatively cached.
+    await v.verifyExternalRef(PMID_REF);
+    await expect(
+      v.verifySpan(PMID_REF, { text: 'quote only in paywalled methods section', offset: 0 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: expect.stringMatching(/no Open Access full text available via Europe PMC/),
+    });
+    expect(calls).toHaveLength(2); // efetch + Europe PMC search only
+
+    // Second attempt reuses negative cache without re-querying Europe PMC.
+    await expect(
+      v.verifySpan(PMID_REF, { text: 'another missing quote', offset: 0 }),
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(calls).toHaveLength(2);
+
+    // Case 2: isOpenAccess === 'Y' but no pmcid -> also negatively cached.
+    const secondRef: ExternalRef = { kind: 'pmid', value: '40010002' };
+    await v.verifyExternalRef(secondRef);
+    await expect(
+      v.verifySpan(secondRef, { text: 'quote not in abstract', offset: 0 }),
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(calls).toHaveLength(4);
+
+    await expect(
+      v.verifySpan(secondRef, { text: 'second quote not in abstract', offset: 0 }),
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(calls).toHaveLength(4);
+  });
+
+  it('negatively caches 404 on fullTextXML and throws invalid_input', async () => {
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX),
+        response: ok({
+          resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC4040404' }] },
+        }),
+      },
+      {
+        match: (u) => u.endsWith('/PMC4040404/fullTextXML'),
+        response: notOk(404, 'Not Found'),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(PMID_REF);
+    await expect(
+      v.verifySpan(PMID_REF, { text: 'quote absent from abstract', offset: 0 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: expect.stringMatching(/no Open Access full text available via Europe PMC/),
+    });
+    expect(calls).toHaveLength(3);
+
+    // Cached negatively -> second miss skips Europe PMC.
+    await expect(v.verifySpan(PMID_REF, { text: 'still absent', offset: 0 })).rejects.toMatchObject(
+      { code: 'invalid_input' },
+    );
+    expect(calls).toHaveLength(3);
+  });
+
+  it('bubbles TransientFetchError on Europe PMC 429 search and does not negatively cache', async () => {
+    let epmcSearchAttempts = 0;
+    const fetch: VerifierFetch = async (url) => {
+      if (url.startsWith('https://eutils.ncbi.nlm.nih.gov/')) {
+        return ok(PMID_ABSTRACT);
+      }
+      if (url.startsWith(EPMC_SEARCH_PREFIX)) {
+        epmcSearchAttempts += 1;
+        if (epmcSearchAttempts === 1) return notOk(429, 'rate limited');
+        return ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC9990001' }] } });
+      }
+      if (url.endsWith('/PMC9990001/fullTextXML')) {
+        return ok(EPMC_FULLTEXT_XML);
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(PMID_REF);
+
+    const err = await v
+      .verifySpan(PMID_REF, { text: '3-year recurrence-free survival was 86.4%', offset: 0 })
+      .then(
+        () => {
+          throw new Error('expected rejection');
+        },
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(TransientFetchError);
+    expect((err as TransientFetchError).status).toBe(429);
+
+    // Retry succeeds because the transient 429 did NOT cache null.
+    await v.verifySpan(PMID_REF, {
+      text: '3-year recurrence-free survival was 86.4%',
+      offset: 0,
+    });
+    expect(epmcSearchAttempts).toBe(2);
+  });
+
+  it('bubbles TransientFetchError on Europe PMC 503 fullTextXML and does not negatively cache', async () => {
+    let xmlAttempts = 0;
+    const fetch: VerifierFetch = async (url) => {
+      if (url.startsWith('https://eutils.ncbi.nlm.nih.gov/')) {
+        return ok(PMID_ABSTRACT);
+      }
+      if (url.startsWith(EPMC_SEARCH_PREFIX)) {
+        return ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC9990002' }] } });
+      }
+      if (url.endsWith('/PMC9990002/fullTextXML')) {
+        xmlAttempts += 1;
+        if (xmlAttempts === 1) return notOk(503, 'service unavailable');
+        return ok(EPMC_FULLTEXT_XML);
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(PMID_REF);
+
+    const err = await v
+      .verifySpan(PMID_REF, { text: '3-year recurrence-free survival was 86.4%', offset: 0 })
+      .then(
+        () => {
+          throw new Error('expected rejection');
+        },
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(TransientFetchError);
+    expect((err as TransientFetchError).status).toBe(503);
+
+    // Retry succeeds because the transient 503 did NOT cache null.
+    await v.verifySpan(PMID_REF, {
+      text: '3-year recurrence-free survival was 86.4%',
+      offset: 0,
+    });
+    expect(xmlAttempts).toBe(2);
+  });
+
+  it('skips Europe PMC entirely when full_text_fallback is false', async () => {
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch, full_text_fallback: false });
+
+    await v.verifyExternalRef(PMID_REF);
+    await expect(
+      v.verifySpan(PMID_REF, { text: 'quote only in full text', offset: 0 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_input',
+      message: expect.stringMatching(/Open Access full-text fallback disabled/),
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls.some((c) => c.url.includes('europepmc'))).toBe(false);
+  });
+
+  it('keeps verifyExternalRef content_hash identical regardless of Europe PMC support', async () => {
+    const crossrefWithEntities = {
+      message: {
+        title: ['KRAS & BRAF outcomes'],
+        abstract: '<jats:p>Hazard ratio &lt; 0.50 (95% CI 0.30&#x2013;0.80).</jats:p>',
+      },
+    };
+    const { fetch: fetchWithFallback, calls: callsWithFallback } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith('https://api.crossref.org/'),
+        response: ok(crossrefWithEntities),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX),
+        response: ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC9876543' }] } }),
+      },
+      {
+        match: (u) => u.endsWith('/PMC9876543/fullTextXML'),
+        response: ok(EPMC_FULLTEXT_XML),
+      },
+    ]);
+    const { fetch: fetchNoFallback, calls: callsNoFallback } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith('https://api.crossref.org/'),
+        response: ok(crossrefWithEntities),
+      },
+    ]);
+
+    const vEnabled = new LiveFetchVerifier({ fetch: fetchWithFallback, full_text_fallback: true });
+    const vDisabled = new LiveFetchVerifier({ fetch: fetchNoFallback, full_text_fallback: false });
+
+    const pmidEnabled = await vEnabled.verifyExternalRef(PMID_REF);
+    const pmidDisabled = await vDisabled.verifyExternalRef(PMID_REF);
+    const expectedPmidHash = createHash('sha256')
+      .update(normalizeForSpanMatch(PMID_ABSTRACT))
+      .digest('hex');
+    expect(pmidEnabled.content_hash).toBe(expectedPmidHash);
+    expect(pmidDisabled.content_hash).toBe(expectedPmidHash);
+
+    const doiEnabled = await vEnabled.verifyExternalRef(DOI_REF);
+    const doiDisabled = await vDisabled.verifyExternalRef(DOI_REF);
+    const expectedDoiComposed =
+      'KRAS & BRAF outcomes\n\nHazard ratio &lt; 0.50 (95% CI 0.30&#x2013;0.80).';
+    const expectedDoiHash = createHash('sha256')
+      .update(normalizeForSpanMatch(expectedDoiComposed))
+      .digest('hex');
+    expect(doiEnabled.content_hash).toBe(expectedDoiHash);
+    expect(doiDisabled.content_hash).toBe(expectedDoiHash);
+
+    // Neither verifier queried Europe PMC during verifyExternalRef.
+    expect(callsWithFallback).toHaveLength(2);
+    expect(callsNoFallback).toHaveLength(2);
+  });
+
+  it('decodes named and numeric XML entities and strips inline JATS tags in fullTextXML', async () => {
+    const entityRichXml = [
+      '<article><body><sec><title>Statistical Findings</title>',
+      '<p>In <italic>KRAS</italic>-mutant tumors, &quot;high-risk&quot; &amp; &apos;stage III&apos; ',
+      'subgroups showed HR &gt; 2.0 (<italic>P</italic> &lt; 0.001; 95% CI 1.4&#x2013;3.1; ',
+      'follow-up 12&#8211;36 months).</p>',
+      '</sec></body></article>',
+    ].join('');
+
+    const { fetch } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://eutils.ncbi.nlm.nih.gov/'),
+        response: ok(PMID_ABSTRACT),
+      },
+      {
+        match: (u) => u.startsWith(EPMC_SEARCH_PREFIX),
+        response: ok({ resultList: { result: [{ isOpenAccess: 'Y', pmcid: 'PMC5551234' }] } }),
+      },
+      {
+        match: (u) => u.endsWith('/PMC5551234/fullTextXML'),
+        response: ok(entityRichXml),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch });
+
+    await v.verifyExternalRef(PMID_REF);
+    await v.verifySpan(PMID_REF, {
+      text: 'In KRAS-mutant tumors, "high-risk" & \'stage III\' subgroups showed HR > 2.0 (P < 0.001; 95% CI 1.4-3.1; follow-up 12-36 months).',
       offset: 0,
     });
   });

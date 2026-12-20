@@ -63,7 +63,7 @@ function renderTable(anchors: CuratorUnresolvablePageData['anchors']): Raw {
       'No unresolvable anchors — every active anchor still resolves to its stored content hash.',
     );
   }
-  return html`<table class="cluster-table">
+  return html`<div class="table-wrap"><table class="cluster-table">
 <thead><tr><th>Anchor</th><th>Reference</th><th>Content hash</th><th>Last known good</th><th>Drift detected</th></tr></thead>
 <tbody>
 ${anchors.map(
@@ -76,5 +76,5 @@ ${anchors.map(
 </tr>`,
 )}
 </tbody>
-</table>`;
+</table></div>`;
 }

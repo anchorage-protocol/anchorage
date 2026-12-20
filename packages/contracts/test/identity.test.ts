@@ -30,6 +30,16 @@ describe('Identity', () => {
     expect(parsed.identity_provider_subject).toBe('12345678');
   });
 
+  it('parses an orcid-provider identity with subject', () => {
+    const parsed = Identity.parse({
+      ...valid,
+      identity_provider: 'orcid',
+      identity_provider_subject: '0000-0002-1825-0097',
+    });
+    expect(parsed.identity_provider).toBe('orcid');
+    expect(parsed.identity_provider_subject).toBe('0000-0002-1825-0097');
+  });
+
   it('rejects a negative attestation_level', () => {
     expect(() => Identity.parse({ ...valid, attestation_level: -1 })).toThrow();
   });

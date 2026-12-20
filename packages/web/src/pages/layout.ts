@@ -1,38 +1,43 @@
 import type { CauseDirectory } from '@anchorage/contracts';
 import { html, type Raw } from '../render.js';
 
-// Shared page chrome. The header is intentionally minimal — brand
-// + tagline + link back home. No navigation menu, no search box: the
-// slice 5b commitment is no interactivity beyond navigation, and the
-// content surfaces (cause list, sub-topic detail) are themselves
-// the navigation. The footer links to the public repo so a reader
-// who lands on the site can find the protocol's source and licensing
-// without hunting.
+// Shared page chrome. Minimal scholarly masthead with direct links
+// to the cause directory, the chronological activity timeline, and
+// the Atom feed. Zero JavaScript; navigation is plain links.
 
 export function siteHeader(): Raw {
   return html`<header class="site">
-  <a class="brand" href="/">Anchorage</a>
-  <span class="tagline">Cooperative open research with auditable lineage.</span>
+  <div class="site-head-inner">
+    <div class="site-brand-block">
+      <a class="brand" href="/">Anchorage</a>
+      <span class="tagline">Cooperative open research with auditable lineage.</span>
+    </div>
+    <nav class="site-nav" aria-label="Primary">
+      <a href="/">Causes</a>
+      <a href="/activity">Activity</a>
+      <a href="/feed.xml">Atom feed</a>
+    </nav>
+  </div>
 </header>`;
 }
 
 export function siteFooter(): Raw {
   return html`<footer class="site">
-  Open protocol · <a href="https://github.com/anchorage-protocol/anchorage">source on GitHub</a> · code AGPL-3.0, data CC BY-SA 4.0
+  <div class="site-foot-inner">
+    <span>Open protocol · <a href="https://github.com/anchorage-protocol/anchorage">source on GitHub</a> · <a href="/activity">activity</a> · <a href="/feed.xml">Atom feed</a></span>
+    <span>Code AGPL-3.0 · data CC BY-SA 4.0</span>
+  </div>
 </footer>`;
 }
 
-// Convenience: render an empty-state phrase. Used by the home page
-// when no causes are active and by the sub-topic page when the
-// graph or frontier is empty. Kept as a helper so the wording is
-// consistent and so future copy passes touch one place.
+// Convenience: render an empty-state phrase. Used across pages when
+// a collection (causes, nodes, frontier, votes, activity) is empty.
 export function emptyState(text: string): Raw {
   return html`<p class="empty">${text}</p>`;
 }
 
-// Render the "no such resource" body. Both pages 404 with the same
-// shell as the success cases so the chrome stays consistent — the
-// reader sees a real page, not a generic browser error.
+// Render the "no such resource" body with the shared masthead and
+// footer so 404/400/403/500 responses feel part of the publication.
 export function notFoundBody(title: string, detail: string): Raw {
   return html`${siteHeader()}
 <main>
@@ -43,7 +48,4 @@ export function notFoundBody(title: string, detail: string): Raw {
 ${siteFooter()}`;
 }
 
-// Convenience for tests / callers that need to inspect cause IDs
-// referenced by the home page. Re-exported so the page modules
-// import a single namespace.
 export type { CauseDirectory };

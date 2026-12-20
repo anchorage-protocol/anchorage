@@ -18,18 +18,22 @@ import {
 //
 // The verifier owns the source-fetching boundary in two halves:
 //
-//   1. `verifyExternalRef(ref)` fetches the source, hashes it (sha256 of
-//      the normalized content per PRD §Verification engine,
-//      "content-addressed: the hash of the fetched content is stored
-//      alongside the `external_ref`, and re-verification compares against
-//      the stored hash"), and returns the hash. The fetched source is
-//      cached in-process under the ref so that —
+//   1. `verifyExternalRef(ref)` fetches the canonical source (PubMed
+//      `efetch` abstract for PMID, Crossref title + abstract for DOI),
+//      hashes it (sha256 of the normalized content per PRD §Verification
+//      engine, "content-addressed: the hash of the fetched content is
+//      stored alongside the `external_ref`, and re-verification compares
+//      against the stored hash"), and returns the hash. The fetched source
+//      is cached in a bounded process-local LRU under the ref so that —
 //
 //   2. `verifySpan(ref, span)` can substring-match the span against the
-//      cached source without re-fetching. A cache miss falls back to a
-//      fresh fetch (the re-verification path); the cache is not load-
-//      bearing for correctness, only for the common case of an anchor
-//      proposal followed by an excerpt proposal in the same process.
+//      cached canonical source without re-fetching. A cache miss falls
+//      back to a fresh canonical fetch (the re-verification path). When a
+//      PMID or DOI span does not appear in the canonical abstract/metadata
+//      and `full_text_fallback` is enabled, `verifySpan` checks Europe PMC
+//      for Open Access JATS full text (cached in a second bounded LRU that
+//      also negatively caches non-OA lookups) without altering the
+//      canonical `content_hash` computed by `verifyExternalRef`.
 //
 // URL anchors are refused in v0 per PRD §Verification engine:
 // "URL-anchors are second-class — metadata-unstable and cloaking-prone —
@@ -84,31 +88,89 @@ export interface LiveFetchVerifierOpts {
   user_agent?: string;
   // Refuse URL anchors. Defaults to true per PRD §Verification engine.
   reject_url?: boolean;
+  // Maximum entries retained in each in-process LRU cache (canonical source
+  // cache and Europe PMC full-text cache). Defaults to 500; must be a
+  // positive integer when supplied.
+  max_cache_entries?: number;
+  // When true (default), `verifySpan` falls back to Europe PMC Open Access
+  // full-text XML for PMID and DOI refs when the span is not found in the
+  // canonical abstract/metadata. Does not affect `verifyExternalRef` hashing.
+  full_text_fallback?: boolean;
 }
 
 const DEFAULT_USER_AGENT = 'anchorage-protocol/0.1 (+https://anchorage.science)';
+const DEFAULT_MAX_CACHE_ENTRIES = 500;
 
 const NCBI_EFETCH = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi';
 const CROSSREF_WORKS = 'https://api.crossref.org/works';
+const EUROPE_PMC_REST = 'https://www.ebi.ac.uk/europepmc/webservices/rest';
+
+// Bounded in-process LRU cache built on Map's insertion-order semantics.
+// `get` promotes hits to most-recently-used; `set` evicts the oldest key
+// once `size > capacity`. Distinguishes cache misses (`undefined`) from
+// cached `null` values so negative lookups can be cached safely.
+class LruCache<K, V> {
+  private readonly map = new Map<K, V>();
+  private readonly capacity: number;
+
+  constructor(capacity: number) {
+    if (!Number.isInteger(capacity) || capacity <= 0) {
+      throw new RangeError(`LruCache capacity must be a positive integer, got ${capacity}`);
+    }
+    this.capacity = capacity;
+  }
+
+  get(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key) as V;
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
+    this.map.set(key, value);
+    if (this.map.size > this.capacity) {
+      const oldest = this.map.keys().next();
+      if (!oldest.done) {
+        this.map.delete(oldest.value);
+      }
+    }
+  }
+}
 
 export class LiveFetchVerifier implements Verifier {
   private readonly fetch: VerifierFetch;
   private readonly api_key: string | undefined;
   private readonly user_agent: string;
   private readonly reject_url: boolean;
-  // Process-local source cache: `verifySpan` after `verifyExternalRef`
-  // for the same ref skips the second network round-trip. Bounded only
-  // by process lifetime; production deployments living long enough for
-  // this to matter pin a real cache (slice 2 persistence, or a follow-up
-  // LRU here) — slice 1 explicitly punts on cache eviction because the
-  // common case is anchor-then-excerpt in one contributor session.
-  private readonly cache = new Map<string, string>();
+  private readonly full_text_fallback: boolean;
+  // Bounded process-local source cache: `verifySpan` after `verifyExternalRef`
+  // for the same ref skips the second network round-trip without allowing
+  // long-lived processes to grow memory unboundedly.
+  private readonly cache: LruCache<string, string>;
+  // Bounded process-local Europe PMC OA full-text cache. Stores `null` for
+  // refs confirmed to have no Open Access full text so paywalled papers are
+  // not re-queried on every span attempt.
+  private readonly fullTextCache: LruCache<string, string | null>;
 
   constructor(opts: LiveFetchVerifierOpts = {}) {
+    const maxCacheEntries = opts.max_cache_entries ?? DEFAULT_MAX_CACHE_ENTRIES;
+    if (!Number.isInteger(maxCacheEntries) || maxCacheEntries <= 0) {
+      throw new RangeError(
+        `max_cache_entries must be a positive integer, got ${String(maxCacheEntries)}`,
+      );
+    }
     this.fetch = opts.fetch ?? (globalThis.fetch as unknown as VerifierFetch);
     this.api_key = opts.ncbi_api_key;
     this.user_agent = opts.user_agent ?? DEFAULT_USER_AGENT;
     this.reject_url = opts.reject_url ?? true;
+    this.full_text_fallback = opts.full_text_fallback ?? true;
+    this.cache = new LruCache<string, string>(maxCacheEntries);
+    this.fullTextCache = new LruCache<string, string | null>(maxCacheEntries);
   }
 
   async verifyExternalRef(ref: ExternalRef): Promise<VerifiedRef> {
@@ -120,17 +182,40 @@ export class LiveFetchVerifier implements Verifier {
   }
 
   async verifySpan(ref: ExternalRef, span: QuotedSpan): Promise<void> {
-    let source = this.cache.get(cacheKey(ref));
+    const key = cacheKey(ref);
+    let source = this.cache.get(key);
     if (source === undefined) {
       source = (await this.fetchSource(ref)).text;
-      this.cache.set(cacheKey(ref), source);
+      this.cache.set(key, source);
     }
-    if (!normalizeForSpanMatch(source).includes(normalizeForSpanMatch(span.text))) {
+    const normalizedSpan = normalizeForSpanMatch(span.text);
+    if (normalizeForSpanMatch(source).includes(normalizedSpan)) {
+      return;
+    }
+
+    if (this.full_text_fallback && (ref.kind === 'pmid' || ref.kind === 'doi')) {
+      const fullText = await this.getOrFetchEuropePmcFullText(ref, key);
+      if (fullText !== null) {
+        if (normalizeForSpanMatch(fullText).includes(normalizedSpan)) {
+          return;
+        }
+        throw new ServerError(
+          'invalid_input',
+          `quoted_span does not appear in abstract or Open Access full text for ${key}`,
+        );
+      }
       throw new ServerError(
         'invalid_input',
-        `quoted_span does not appear in source for ${ref.kind}:${ref.value}`,
+        `quoted_span does not appear in abstract/metadata for ${key} (no Open Access full text available via Europe PMC)`,
       );
     }
+
+    throw new ServerError(
+      'invalid_input',
+      ref.kind === 'url'
+        ? `quoted_span does not appear in source for ${key}`
+        : `quoted_span does not appear in abstract/metadata for ${key} (Open Access full-text fallback disabled)`,
+    );
   }
 
   // Each source fetch returns the `text` used for hashing and span
@@ -196,13 +281,13 @@ export class LiveFetchVerifier implements Verifier {
   }
 
   // DOI via Crossref `works/{doi}`. Returns JSON metadata; we compose
-  // title + abstract for span matching. Abstracts in Crossref are often
-  // JATS-XML-wrapped (`<jats:p>...</jats:p>`); tags are stripped. Many
-  // DOIs have no abstract field at all — the v0 limitation is that for
-  // those records, a contributor can only span-match against the title.
-  // PRD §Verification engine doesn't promise fuller source retrieval; a
-  // Phase 3 fallback (Unpaywall, publisher fetch, full-text DBs) would
-  // broaden this without changing the verifier's contract.
+  // title + abstract for canonical hashing and initial span matching.
+  // Abstracts in Crossref are often JATS-XML-wrapped (`<jats:p>...</jats:p>`);
+  // tags are stripped via `stripJatsTags` (unchanged so existing live
+  // production anchors keep identical `content_hash` values on periodic
+  // re-verification). Many DOIs carry no abstract field in Crossref — when
+  // `full_text_fallback` is enabled, `verifySpan` falls back to Europe PMC
+  // Open Access full text for span matching.
   private async fetchDoi(doi: string): Promise<FetchedSource> {
     const url = `${CROSSREF_WORKS}/${encodeURIComponent(doi)}`;
     const res = await this.fetchWithUserAgent(url, { Accept: 'application/json' });
@@ -250,6 +335,112 @@ export class LiveFetchVerifier implements Verifier {
     }
     // No structured record to mine — a raw URL fetch yields text only.
     return { text: body };
+  }
+
+  private async getOrFetchEuropePmcFullText(
+    ref: Extract<ExternalRef, { kind: 'pmid' | 'doi' }>,
+    key: string,
+  ): Promise<string | null> {
+    const cached = this.fullTextCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const result = await this.fetchEuropePmcFullText(ref);
+    if (result.cacheable) {
+      this.fullTextCache.set(key, result.text);
+    }
+    return result.text;
+  }
+
+  // Europe PMC Open Access full-text fallback for span verification.
+  //   1. Search `rest/search?query=...&format=json&resultType=lite` for a
+  //      matching record with `isOpenAccess === 'Y'` and a `PMC*` id.
+  //   2. Fetch `rest/{pmcid}/fullTextXML`, strip JATS tags, and decode
+  //      XML entities into plain text for substring matching.
+  //
+  // Upstream 429/5xx responses bubble as `TransientFetchError` without
+  // writing `null` into `fullTextCache`. Clean negative outcomes (not OA,
+  // missing PMCID, 404/4xx, empty body) return `{ text: null, cacheable: true }`
+  // so repeated spans against a paywalled paper do not re-hit Europe PMC.
+  // Unexpected non-transient fetch or parse throws degrade to uncached `null`.
+  private async fetchEuropePmcFullText(
+    ref: Extract<ExternalRef, { kind: 'pmid' | 'doi' }>,
+  ): Promise<{ text: string | null; cacheable: boolean }> {
+    const query = ref.kind === 'pmid' ? `EXT_ID:${ref.value} AND SRC:MED` : `DOI:"${ref.value}"`;
+    const params = new URLSearchParams({
+      query,
+      format: 'json',
+      resultType: 'lite',
+    });
+    const searchUrl = `${EUROPE_PMC_REST}/search?${params.toString()}`;
+
+    let searchRes: VerifierResponse;
+    try {
+      searchRes = await this.fetchWithUserAgent(searchUrl, { Accept: 'application/json' });
+    } catch (err) {
+      if (err instanceof TransientFetchError) throw err;
+      return { text: null, cacheable: false };
+    }
+
+    if (!searchRes.ok) {
+      if (searchRes.status === 429 || searchRes.status >= 500) {
+        throw refusalFor(searchRes.status, `europepmc:${cacheKey(ref)}`);
+      }
+      return { text: null, cacheable: true };
+    }
+
+    let searchBody: EuropePmcSearchResponse | null | undefined;
+    try {
+      searchBody = (await searchRes.json()) as EuropePmcSearchResponse | null | undefined;
+    } catch {
+      return { text: null, cacheable: false };
+    }
+
+    const results = searchBody?.resultList?.result;
+    if (!Array.isArray(results)) {
+      return { text: null, cacheable: true };
+    }
+
+    const oaHit = results.find(
+      (r) =>
+        r.isOpenAccess === 'Y' &&
+        typeof r.pmcid === 'string' &&
+        r.pmcid.trim().startsWith('PMC') &&
+        r.pmcid.trim().length > 3,
+    );
+    const pmcid = oaHit?.pmcid?.trim();
+    if (!pmcid) {
+      return { text: null, cacheable: true };
+    }
+
+    const fullTextUrl = `${EUROPE_PMC_REST}/${encodeURIComponent(pmcid)}/fullTextXML`;
+    let fullTextRes: VerifierResponse;
+    try {
+      fullTextRes = await this.fetchWithUserAgent(fullTextUrl, { Accept: 'application/xml' });
+    } catch (err) {
+      if (err instanceof TransientFetchError) throw err;
+      return { text: null, cacheable: false };
+    }
+
+    if (!fullTextRes.ok) {
+      if (fullTextRes.status === 429 || fullTextRes.status >= 500) {
+        throw refusalFor(fullTextRes.status, `europepmc:${pmcid}`);
+      }
+      return { text: null, cacheable: true };
+    }
+
+    let xml: string;
+    try {
+      xml = await fullTextRes.text();
+    } catch {
+      return { text: null, cacheable: false };
+    }
+
+    const extracted = extractJatsFullText(xml).trim();
+    if (extracted.length === 0) {
+      return { text: null, cacheable: true };
+    }
+    return { text: extracted, cacheable: true };
   }
 
   private async fetchWithUserAgent(
@@ -306,6 +497,17 @@ interface CrossrefMessage {
   published?: { 'date-parts'?: number[][] };
 }
 
+interface EuropePmcSearchResponse {
+  resultList?: {
+    result?: EuropePmcSearchResult[];
+  };
+}
+
+interface EuropePmcSearchResult {
+  pmcid?: string;
+  isOpenAccess?: string;
+}
+
 // Strip JATS XML tags from Crossref abstract fields. Crossref returns
 // abstracts wrapped in `<jats:p>...</jats:p>` (sometimes with `<jats:sec>`,
 // `<jats:title>`, inline `<italic>`, etc.). We're not parsing JATS — we
@@ -313,6 +515,51 @@ interface CrossrefMessage {
 // substring span matching.
 function stripJatsTags(s: string): string {
   return s.replace(/<[^>]+>/g, ' ');
+}
+
+// Inline JATS formatting elements that carry no word boundary of their own
+// (e.g. `(<italic>P</italic> &lt; 0.001)` or `<italic>KRAS</italic>-mutant`).
+// Stripping these without inserting whitespace avoids breaking spans with
+// synthetic spaces around punctuation, while block/structural tags still
+// collapse to spaces via `stripJatsTags`.
+const INLINE_JATS_TAGS =
+  /<\/?(?:jats:)?(?:italic|bold|sup|sub|underline|sc|monospace|roman|overline|strike)(?=[\s/>])[^>]*>/gi;
+
+const NAMED_XML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '\u2013',
+  mdash: '\u2014',
+  minus: '\u2212',
+  hellip: '\u2026',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201c',
+  rdquo: '\u201d',
+};
+
+function decodeXmlEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/gi, (match, token: string) => {
+    if (token.startsWith('#')) {
+      const isHex = token[1] === 'x' || token[1] === 'X';
+      const codePoint = Number.parseInt(token.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+      if (Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff) {
+        return String.fromCodePoint(codePoint);
+      }
+      return match;
+    }
+    return NAMED_XML_ENTITIES[token.toLowerCase()] ?? match;
+  });
+}
+
+function extractJatsFullText(xml: string): string {
+  const withoutComments = xml.replace(/<!--[\s\S]*?-->/g, ' ');
+  const withoutInline = withoutComments.replace(INLINE_JATS_TAGS, '');
+  return decodeXmlEntities(stripJatsTags(withoutInline));
 }
 
 // ---------------------------------------------------------------------------

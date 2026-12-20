@@ -1,4 +1,5 @@
 import type {
+  ActivityFeed,
   CauseDirectory,
   CauseId,
   ContributorProfile,
@@ -8,6 +9,8 @@ import type {
   NodeId,
   NodeNeighborhood,
   Proposal,
+  ProposalDetail,
+  ProposalId,
   QueryFrontierOutput,
   Subgraph,
   SubTopicDetail,
@@ -66,8 +69,15 @@ export interface AnchorageReader {
   queryFrontier(subTopicId: SubTopicId): Promise<QueryFrontierOutput>;
   // `manuscript://{sub-topic-id}` resource. Sub-topic projection
   // (outline + cited claims + credited contributors). Drives the
-  // manuscript page (slice 6b).
+  // manuscript page (slice 6b) and scholarly export routes.
   getManuscript(id: SubTopicId): Promise<Manuscript>;
+  // Detailed read-path view of a single proposal, including hydrated
+  // source metadata, peer review votes with display names, and
+  // referenced parent nodes. Calibration copies refuse as not_found.
+  getProposalDetail(id: ProposalId): Promise<ProposalDetail>;
+  // Chronological (newest-first) activity feed across accepted nodes,
+  // staged proposals, and resolved non-node-materializing proposals.
+  getActivityFeed(options?: { sub_topic_id?: SubTopicId; limit?: number }): Promise<ActivityFeed>;
 }
 
 // Curator-only reader (slice 7b). Mounted by the web tier as a

@@ -5,24 +5,13 @@ import type {
 } from '@anchorage/contracts';
 import { html, type Raw, renderDocument } from '../render.js';
 import { baselineStylesheet } from '../styles.js';
+import { renderTime } from './format.js';
 import { emptyState, siteFooter, siteHeader } from './layout.js';
 
-// Contributor profile page (slice 5c). The anonymous-browse-safe
-// projection of a contributor: display fields + per-(cause,
-// sub-topic) eligibility-tier records. The page never shows raw
-// `demonstrated`/`recent` numbers — PRD §Reputation commits
-// "eligibility tiers public; numeric reputation private" — and
-// the `ContributorProfile` wire shape enforces that by carrying
-// tier labels only.
-//
-// Status surfacing: a `revoked` contributor renders normally (their
-// graph history is preserved per PRD §Identity Revocation), with a
-// clear inline notice so readers can correlate revocation against
-// past contributions. The contributor page does not yet surface
-// *which* edges / nodes the contributor proposed — that's a graph-walk
-// projection deferred beyond slice 6 (the manuscript projection
-// credits contributors by sub-topic; a per-contributor drill-down
-// across causes is a later enhancement, not a v0 target).
+// Contributor profile page. Surfaces public display fields and
+// per-(cause, sub-topic) eligibility tiers using human sub-topic
+// and cause names whenever present. Numeric reputation stays private
+// by construction (PRD §Reputation).
 
 export function renderContributorPage(data: ContributorProfile): string {
   const body = html`${siteHeader()}
@@ -33,7 +22,7 @@ export function renderContributorPage(data: ContributorProfile): string {
   <h1>${data.contributor.display_name}</h1>
   <p class="node-id">${data.contributor.id}</p>
   ${data.contributor.status === 'revoked' ? revokedNotice() : null}
-  <p>Joined ${data.contributor.created_at}.</p>
+  <p class="muted">Joined ${renderTime(data.contributor.created_at, 'date')}.</p>
 
   <h2>Eligibility tiers</h2>
   ${renderTierTable(data.reputation.entries)}
@@ -60,7 +49,7 @@ function renderTierTable(entries: readonly PublicReputationEntry[]): Raw {
 ${entries.map(
   (e) => html`<li>
   <span class="tier-pill tier-${e.tier}">${tierLabel(e.tier)}</span>
-  in <a href="/sub-topic/${e.sub_topic_id}">${e.sub_topic_id}</a>
+  <span class="tier-scope">in <a href="/sub-topic/${e.sub_topic_id}">${e.sub_topic_name ?? e.sub_topic_id}</a> <span class="tier-cause">(${e.cause_name ?? e.cause_id})</span></span>
 </li>`,
 )}
 </ul>
@@ -68,10 +57,6 @@ ${entries.map(
 }
 
 function tierLabel(tier: PublicReputationTier): string {
-  // Human-readable rephrasing of the wire enum. Kept stable so
-  // future tier additions (the PRD reserves the right to refine) are
-  // a one-spot edit. The label is purely cosmetic — the wire shape
-  // is what consumers branch on.
   switch (tier) {
     case 'none':
       return 'not in pool';

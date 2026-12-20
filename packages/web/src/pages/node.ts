@@ -1,51 +1,66 @@
 import type { Edge, Node, NodeId, NodeNeighborhood } from '@anchorage/contracts';
+import { renderNodeBibtex } from '../exports.js';
 import { html, type Raw, renderDocument } from '../render.js';
 import { baselineStylesheet } from '../styles.js';
+import {
+  DEFAULT_CANONICAL_ORIGIN,
+  formatPlainBibCitation,
+  nodeKindLabel,
+  renderSourceMetadataCard,
+  renderTime,
+  truncateText,
+} from './format.js';
 import { emptyState, siteFooter, siteHeader } from './layout.js';
-import { renderExternalRef } from './refs.js';
 
-// Node-detail page (slice 5c). Renders the node itself plus its
-// immediate active-edge neighborhood, with the provenance the graph
-// already carries (created_by → contributor profile, kind-specific
-// fields per `Node` discriminated-union: anchor external_ref +
-// content_hash, excerpt quoted_span). Edge endpoints (neighbors)
-// link back to their own node pages.
-//
-// What's deliberately NOT here (consciously deferred):
-// - A graph-diagram projection — readers reading source HTML get a
-//   useful list, not a canvas they can't navigate.
-// - Per-supersedes survivorship metadata (slice 6 manuscript
-//   projection territory).
-// - Review/voting history (contributor-view concern, not anonymous-
-//   browse).
+// Node-detail page. Renders an active claim node with its human-
+// readable breadcrumbs, verified bibliographic source card (for
+// anchors) or quoted span (for excerpts), proposer attribution by
+// display name, hydrated edge neighborhood, and a zero-JS citation
+// block.
 
 export function renderNodePage(data: NodeNeighborhood): string {
+  const { node } = data;
+  const proposerName = data.proposer_display_name ?? node.created_by;
+  const subTopicLabel = data.home_sub_topic_name ?? node.home_sub_topic_id;
+  const canonicalUrl = `${DEFAULT_CANONICAL_ORIGIN}/node/${node.id}`;
+
   const body = html`${siteHeader()}
 <main>
   <div class="crumb">
-    <a href="/">Causes</a> · <a href="/sub-topic/${data.node.home_sub_topic_id}">${data.node.home_sub_topic_id}</a>
+    <a href="/">Causes</a>${data.cause_name ? html` · ${data.cause_name}` : null} · <a href="/sub-topic/${node.home_sub_topic_id}">${subTopicLabel}</a>
   </div>
-  <h1>
-    <span class="node-kind">${data.node.kind}</span>
-    ${data.node.content}
-  </h1>
-  <p class="node-id">${data.node.id}</p>
+  <div class="page-badges">
+    <span class="node-kind badge badge-${node.kind}">${nodeKindLabel(node.kind)}</span>
+    <span class="status-pill status-${node.status}">${node.status}</span>
+  </div>
+  <h1>${node.content}</h1>
+  <p class="node-id">${node.id}</p>
 
-  ${kindSpecificDetails(data.node)}
+  ${kindSpecificDetails(node)}
 
   <h2>Provenance</h2>
   <ul class="provenance">
-    <li>Proposed by <a href="/contributor/${data.node.created_by}">${data.node.created_by}</a></li>
-    <li>Created ${data.node.created_at}</li>
-    <li>Status: ${data.node.status}</li>
+    <li>Proposed by <a href="/contributor/${node.created_by}">${proposerName}</a></li>
+    <li>Home sub-topic: <a href="/sub-topic/${node.home_sub_topic_id}">${subTopicLabel}</a>${data.cause_name ? html` <span class="muted">(${data.cause_name})</span>` : null}</li>
+    ${node.proposal_id ? html`<li>Materialized from proposal <a href="/proposal/${node.proposal_id}">${node.proposal_id}</a></li>` : null}
+    <li>Created ${renderTime(node.created_at, 'datetime')}</li>
+    <li>Status: <span class="status-pill status-${node.status}">${node.status}</span></li>
   </ul>
 
   <h2>Neighbors</h2>
   ${renderNeighbors(data)}
+
+  ${renderCiteBlock(node, proposerName, canonicalUrl)}
 </main>
 ${siteFooter()}`;
+
+  const pageTitle =
+    node.kind === 'anchor' && node.source_metadata?.title
+      ? `${truncateText(node.source_metadata.title, 70)} — Anchorage`
+      : `${nodeKindLabel(node.kind)}: ${truncateText(node.content, 60)} — Anchorage`;
+
   return renderDocument({
-    title: `${data.node.kind} ${data.node.id} — Anchorage`,
+    title: pageTitle,
     stylesheet: baselineStylesheet,
     body,
   });
@@ -55,22 +70,19 @@ function kindSpecificDetails(node: Node): Raw {
   switch (node.kind) {
     case 'anchor':
       return html`<h2>Source</h2>
-<ul class="anchor-source">
-  <li>Reference: ${renderExternalRef(node.external_ref)}</li>
-  <li>Content hash: <span class="node-id">${node.content_hash}</span></li>
-</ul>`;
+${renderSourceMetadataCard({
+  ...(node.source_metadata !== undefined ? { metadata: node.source_metadata } : {}),
+  externalRef: node.external_ref,
+  contentHash: node.content_hash,
+  lastVerifiedAt: node.last_verified_at,
+})}`;
     case 'excerpt':
-      // The span `text` is the server-verified content (matched against
-      // the source); `offset` is an unverified contributor hint and is
-      // deliberately not surfaced as an authoritative locator (see
-      // contracts QuotedSpan).
+      // Only the server-verified `text` is surfaced; the unverified
+      // contributor offset hint is not shown as an authoritative locator.
       return html`<h2>Quoted span</h2>
 <blockquote class="excerpt-span">${node.quoted_span.text}</blockquote>`;
     case 'synthesis':
     case 'open_question':
-      // Synthesis and open-question carry only the common
-      // `content`/`status` fields; the inbound `derives` edges in
-      // the Neighbors section surface the parents.
       return html``;
   }
 }
@@ -81,33 +93,103 @@ function renderNeighbors(data: NodeNeighborhood): Raw {
       'No active edges touch this node yet — an isolated point in the graph (or, for a freshly accepted anchor, awaiting an excerpt).',
     );
   }
-  // Hydrate the neighbor lookup once so each edge can render the
-  // counterpart node's kind + display content.
   const neighborById = new Map<NodeId, Node>();
   for (const n of data.neighbors) {
     neighborById.set(n.id, n);
   }
   return html`<ul class="edge-list">
-${data.edges.map((edge) => renderEdgeRow(data.node.id, edge, neighborById))}
+${data.edges.map((edge) =>
+  renderEdgeRow(data.node.id, edge, neighborById, data.neighbor_proposer_names),
+)}
 </ul>`;
 }
 
-function renderEdgeRow(thisNodeId: NodeId, edge: Edge, neighbors: Map<NodeId, Node>): Raw {
-  // Edge direction: render which side of the edge *this* node sits
-  // on, and link to the counterpart. The arrow direction in the
-  // text follows the edge's semantic direction (from → to) so a
-  // reader sees the relationship even when this node is on the
-  // `to` side.
+function renderEdgeRow(
+  thisNodeId: NodeId,
+  edge: Edge,
+  neighbors: Map<NodeId, Node>,
+  proposerNames?: Record<string, string>,
+): Raw {
   const otherId = edge.from === thisNodeId ? edge.to : edge.from;
   const other = neighbors.get(otherId);
-  const direction = edge.from === thisNodeId ? '→' : '←';
-  const otherLink = other
-    ? html`<a href="/node/${other.id}"><span class="node-kind">${other.kind}</span> ${truncate(other.content, 80)}</a>`
-    : html`<a href="/node/${otherId}">${otherId}</a>`;
-  return html`<li><span class="edge-kind">${edge.kind}</span> <span class="edge-arrow">${direction}</span> ${otherLink}</li>`;
+  const isOutgoing = edge.from === thisNodeId;
+  const direction = isOutgoing ? '→' : '←';
+  const relationHint = edgeRelationHint(edge, isOutgoing);
+
+  if (!other) {
+    return html`<li class="neighbor-card">
+  <div class="neighbor-rel"><span class="edge-kind">${edge.kind}</span> <span class="edge-arrow">${direction}</span> <span class="muted">${relationHint}</span></div>
+  <a href="/node/${otherId}">${otherId}</a>
+</li>`;
+  }
+
+  const label =
+    other.kind === 'anchor' && other.source_metadata?.title
+      ? other.source_metadata.title
+      : truncateText(other.content, 120);
+  const neighborAuthor = proposerNames?.[other.created_by];
+
+  return html`<li class="neighbor-card">
+  <div class="neighbor-rel">
+    <span class="edge-kind">${edge.kind}</span>
+    <span class="edge-arrow">${direction}</span>
+    <span class="muted">${relationHint}</span>
+  </div>
+  <div class="neighbor-target">
+    <span class="node-kind badge badge-${other.kind}">${nodeKindLabel(other.kind)}</span>
+    <a class="neighbor-link" href="/node/${other.id}">${label}</a>
+  </div>
+  ${
+    other.kind === 'anchor' && other.source_metadata?.title && other.content !== label
+      ? html`<div class="neighbor-sub">${truncateText(other.content, 120)}</div>`
+      : null
+  }
+  ${
+    edge.kind === 'supersedes'
+      ? html`<div class="neighbor-sub">Rationale: ${edge.rationale}</div>`
+      : null
+  }
+  ${
+    neighborAuthor !== undefined
+      ? html`<div class="neighbor-meta">Proposed by <a href="/contributor/${other.created_by}">${neighborAuthor}</a></div>`
+      : null
+  }
+</li>`;
 }
 
-function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, max - 1)}…`;
+function edgeRelationHint(edge: Edge, isOutgoing: boolean): string {
+  if (edge.kind === 'derives') {
+    return isOutgoing ? 'supports' : 'derived from';
+  }
+  return isOutgoing ? 'superseded by' : 'supersedes';
+}
+
+function renderCiteBlock(node: Node, proposerName: string, canonicalUrl: string): Raw {
+  const plainCitation =
+    node.kind === 'anchor'
+      ? `${formatPlainBibCitation(node.source_metadata, node.content, node.external_ref)}. ${canonicalUrl}`
+      : `${proposerName} (${node.created_at.slice(0, 4)}). ${node.content}. Anchorage ${nodeKindLabel(node.kind)}. ${canonicalUrl}`;
+
+  const bibtex = renderNodeBibtex(node, {
+    proposerDisplayName: proposerName,
+    baseUrl: DEFAULT_CANONICAL_ORIGIN,
+  });
+
+  return html`<details class="cite-box">
+  <summary>Cite this node</summary>
+  <div class="cite-content">
+    <div class="cite-field">
+      <div class="cite-label">Canonical URL</div>
+      <pre class="cmd">${canonicalUrl}</pre>
+    </div>
+    <div class="cite-field">
+      <div class="cite-label">Plain-text citation</div>
+      <pre class="cmd">${plainCitation}</pre>
+    </div>
+    <div class="cite-field">
+      <div class="cite-label">BibTeX</div>
+      <pre class="cmd">${bibtex}</pre>
+    </div>
+  </div>
+</details>`;
 }

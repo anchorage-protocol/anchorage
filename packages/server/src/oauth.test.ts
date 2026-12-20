@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FakeGithubApi, GithubOAuthAuthenticator } from './auth-github.js';
+import { FakeOrcidApi, OrcidOAuthAuthenticator } from './auth-orcid.js';
 import { FakeClock } from './clock.js';
 import { SeededIdGen } from './id-gen.js';
 import { OAuthProvider, type OAuthResult } from './oauth.js';
 import { Server } from './server.js';
+import { SqliteStore } from './sqlite-store.js';
 import { FakeVerifier } from './verifier.js';
 
 // MCP-spec OAuth 2.1 AS (PRD §MCP authorization). Coverage pins:
@@ -488,5 +493,274 @@ describe('OAuthProvider — github callback failure modes', () => {
     const { oauth } = setup();
     const r = await oauth.githubCallback(new URLSearchParams({ error: 'access_denied' }));
     expect(jsonBody(r)['error']).toBe('access_denied');
+  });
+
+  it('rejects orcidCallback when ORCID is not configured', async () => {
+    const { oauth } = setup();
+    const r = await oauth.orcidCallback(
+      new URLSearchParams({ state: 'any', code: 'orcid_web_code_test' }),
+    );
+    expect(r.status).toBe(400);
+    expect(jsonBody(r)['error']).toBe('invalid_request');
+  });
+});
+
+describe('OAuthProvider — constructor validation', () => {
+  it('refuses when neither gh nor orcid authenticator is provided', () => {
+    expect(() => new OAuthProvider({ baseUrl: BASE })).toThrow(/at least one authenticator/);
+  });
+});
+
+describe('OAuthProvider — persisted dynamic client registrations', () => {
+  it('persists registered clients in MemoryStore across a brand-new OAuthProvider instance', () => {
+    const clock = new FakeClock('2026-05-14T00:00:00.000Z', 0);
+    const { server, gh, oauth } = setup(clock);
+    const clientId = registerClient(oauth, 'https://client.test/callback');
+    expect(server.store.oauthClients.get(clientId)?.client_id).toBe(clientId);
+
+    // Simulate process restart against the same Store.
+    const restarted = new OAuthProvider({ gh, baseUrl: BASE });
+    const authz = restarted.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'https://client.test/callback',
+        code_challenge: pkce('v'.repeat(64)),
+        code_challenge_method: 'S256',
+        resource: `${BASE}/mcp`,
+      }),
+    );
+    expect(authz.kind).toBe('html');
+  });
+
+  it('persists registered clients and updated last_seen_ms across SqliteStore reopen', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'anchorage-oauth-'));
+    const dbPath = join(tmp, 'oauth.db');
+    try {
+      const t0 = new FakeClock('2026-05-14T00:00:00.000Z', 0);
+      const store1 = new SqliteStore({ path: dbPath });
+      let clientId: string;
+      let initialLastSeen: number;
+      try {
+        const server1 = new Server({
+          store: store1,
+          clock: t0,
+          idGen: new SeededIdGen('oauth-sqlite-1'),
+          verifier: new FakeVerifier(),
+        });
+        const gh1 = new GithubOAuthAuthenticator({
+          server: server1,
+          githubApi: new FakeGithubApi(),
+        });
+        const oauth1 = new OAuthProvider({ gh: gh1, baseUrl: BASE });
+        clientId = registerClient(oauth1, 'https://client.test/callback');
+        initialLastSeen = store1.oauthClients.get(clientId)?.last_seen_ms ?? 0;
+
+        // Touch the client 20 days later via /authorize — must persist updated last_seen_ms.
+        t0.advance(20 * 24 * 60 * 60 * 1000);
+        const touched = oauth1.authorize(
+          new URLSearchParams({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: 'https://client.test/callback',
+            code_challenge: pkce('v'.repeat(64)),
+            code_challenge_method: 'S256',
+            resource: `${BASE}/mcp`,
+          }),
+        );
+        expect(touched.kind).toBe('html');
+      } finally {
+        store1.close();
+      }
+
+      // Reopen 15 days after the touch (35 days after initial registration,
+      // but only 15 days since last_seen_ms): persisted touch keeps it alive.
+      const t2 = new FakeClock('2026-06-18T00:00:00.000Z', 0);
+      const store2 = new SqliteStore({ path: dbPath });
+      try {
+        const persisted = store2.oauthClients.get(clientId);
+        expect(persisted).toBeDefined();
+        expect(persisted?.last_seen_ms).toBeGreaterThan(initialLastSeen);
+
+        const server2 = new Server({
+          store: store2,
+          clock: t2,
+          idGen: new SeededIdGen('oauth-sqlite-2'),
+          verifier: new FakeVerifier(),
+        });
+        const gh2 = new GithubOAuthAuthenticator({
+          server: server2,
+          githubApi: new FakeGithubApi(),
+        });
+        const oauth2 = new OAuthProvider({ gh: gh2, baseUrl: BASE });
+        const authz = oauth2.authorize(
+          new URLSearchParams({
+            response_type: 'code',
+            client_id: clientId,
+            redirect_uri: 'https://client.test/callback',
+            code_challenge: pkce('v'.repeat(64)),
+            code_challenge_method: 'S256',
+            resource: `${BASE}/mcp`,
+          }),
+        );
+        expect(authz.kind).toBe('html');
+      } finally {
+        store2.close();
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('OAuthProvider — multi-IdP (GitHub + ORCID)', () => {
+  function setupDual() {
+    const clock = new FakeClock('2026-05-14T00:00:00.000Z', 0);
+    const server = new Server({
+      clock,
+      idGen: new SeededIdGen('oauth-dual'),
+      verifier: new FakeVerifier(),
+    });
+    const gh = new GithubOAuthAuthenticator({ server, githubApi: new FakeGithubApi() });
+    const orcid = new OrcidOAuthAuthenticator({ server, orcidApi: new FakeOrcidApi() });
+    server.setAuthenticator(gh);
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const oauth = new OAuthProvider({
+      gh,
+      orcid,
+      baseUrl: BASE,
+      log: (message, fields) => logs.push(fields !== undefined ? { message, fields } : { message }),
+    });
+    return { server, gh, orcid, oauth, logs };
+  }
+
+  it('shows both GitHub and ORCID links on the consent page when both are wired', () => {
+    const { oauth } = setupDual();
+    const id = registerClient(oauth);
+    const page = oauth.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: id,
+        redirect_uri: 'https://client.test/callback',
+        code_challenge: pkce('v'.repeat(64)),
+        code_challenge_method: 'S256',
+        resource: `${BASE}/mcp`,
+      }),
+    );
+    expect(page.kind).toBe('html');
+    if (page.kind === 'html') {
+      expect(page.body).toContain('Authorize with GitHub');
+      expect(page.body).toContain('Authorize with ORCID');
+      expect(page.body).toContain('github.test/login/oauth/authorize');
+      expect(page.body).toContain('orcid.test/oauth/authorize');
+      expect(page.body).not.toContain('<script');
+    }
+  });
+
+  it('completes a full ORCID authorize → callback → token PKCE round-trip', async () => {
+    const { server, oauth, logs } = setupDual();
+    const redirect = 'https://client.test/callback';
+    const verifier = 'orcid-verifier-'.repeat(4);
+    const clientId = registerClient(oauth, redirect);
+
+    const page = oauth.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: redirect,
+        code_challenge: pkce(verifier),
+        code_challenge_method: 'S256',
+        resource: `${BASE}/mcp`,
+        state: 'orcid-state',
+      }),
+    );
+    if (page.kind !== 'html') throw new Error(`expected html, got ${page.kind}`);
+    const orcidUrl = /href="([^"]*orcid\.test[^"]*)"/.exec(page.body)?.[1];
+    expect(orcidUrl).toBeTruthy();
+    const sid = new URL((orcidUrl as string).replace(/&amp;/g, '&')).searchParams.get('state');
+    expect(sid).toBeTruthy();
+
+    const cb = await oauth.orcidCallback(
+      new URLSearchParams({ state: sid as string, code: 'orcid_web_code_test' }),
+    );
+    expect(cb.kind).toBe('redirect');
+    if (cb.kind !== 'redirect') throw new Error('expected redirect');
+    const loc = new URL(cb.location);
+    expect(loc.searchParams.get('state')).toBe('orcid-state');
+    const code = loc.searchParams.get('code') as string;
+    expect(code).toBeTruthy();
+
+    const tok = oauth.token({
+      grant_type: 'authorization_code',
+      client_id: clientId,
+      code,
+      code_verifier: verifier,
+      redirect_uri: redirect,
+      resource: `${BASE}/mcp`,
+    });
+    expect(tok.status).toBe(200);
+    const accessToken = jsonBody(tok)['access_token'] as string;
+    expect(accessToken).toBeTruthy();
+
+    // Bearer token minted by ORCID resolves through the server's active authenticator.
+    const caller = server.authenticator.authenticate(accessToken);
+    const identity = server.store.identities.get(caller.identity_id);
+    expect(identity?.identity_provider).toBe('orcid');
+    expect(identity?.identity_provider_subject).toBe('0000-0002-1825-0097');
+    expect(
+      logs.some(
+        (l) =>
+          l.message === 'oauth.authorized' &&
+          l.fields?.['identity_id'] === caller.identity_id &&
+          l.fields?.['orcid'] === '0000-0002-1825-0097',
+      ),
+    ).toBe(true);
+  });
+
+  it('works in ORCID-only mode and refuses githubCallback cleanly', async () => {
+    const server = new Server({
+      clock: new FakeClock('2026-05-14T00:00:00.000Z', 0),
+      idGen: new SeededIdGen('oauth-orcid-only'),
+      verifier: new FakeVerifier(),
+    });
+    const orcid = new OrcidOAuthAuthenticator({ server, orcidApi: new FakeOrcidApi() });
+    server.setAuthenticator(orcid);
+    const oauth = new OAuthProvider({ orcid, baseUrl: BASE });
+
+    const clientId = registerClient(oauth);
+    const page = oauth.authorize(
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'https://client.test/callback',
+        code_challenge: pkce('v'.repeat(64)),
+        code_challenge_method: 'S256',
+        resource: `${BASE}/mcp`,
+      }),
+    );
+    expect(page.kind).toBe('html');
+    if (page.kind === 'html') {
+      expect(page.body).toContain('Authorize with ORCID');
+      expect(page.body).not.toContain('Authorize with GitHub');
+    }
+
+    const ghCb = await oauth.githubCallback(
+      new URLSearchParams({ state: 'any', code: 'gh_web_code_test' }),
+    );
+    expect(ghCb.status).toBe(400);
+    expect(jsonBody(ghCb)['error']).toBe('invalid_request');
+  });
+
+  it('handles ORCID callback error and unknown session failure modes', async () => {
+    const { oauth } = setupDual();
+    const errRes = await oauth.orcidCallback(new URLSearchParams({ error: 'access_denied' }));
+    expect(errRes.status).toBe(400);
+    expect(jsonBody(errRes)['error']).toBe('access_denied');
+
+    const unknownRes = await oauth.orcidCallback(
+      new URLSearchParams({ state: 'nope', code: 'orcid_web_code_test' }),
+    );
+    expect(unknownRes.status).toBe(400);
+    expect(jsonBody(unknownRes)['error']).toBe('invalid_request');
   });
 });

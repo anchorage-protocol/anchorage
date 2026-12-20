@@ -78,6 +78,22 @@ async function runScenario(store: Store): Promise<void> {
     quoted_span: { text: 'span', offset: 0 },
   });
   server.curator.acceptProposal(excerpt.proposal_id);
+  // Exercise oauthClients and calibrationCopies across both backends so
+  // parity and close/reopen durability cover both collections.
+  store.oauthClients.set('cli_parity_1', {
+    client_id: 'cli_parity_1',
+    redirect_uris: ['https://client.example/callback'],
+    client_name: 'Parity MCP Client',
+    last_seen_ms: 1767225600000,
+  });
+  store.calibrationCopies.set('prp_cal_parity_1' as never, {
+    source_proposal_id: anchor.proposal_id,
+    expected_decision: 'reject',
+    cause_id: cause.id,
+    sub_topic_id: st.id,
+    assigned_to: caller.identity_id,
+    created_at: server.clock.now(),
+  });
 }
 
 function snapshot(store: Store): Record<string, [string, unknown][]> {
@@ -106,6 +122,8 @@ function snapshot(store: Store): Record<string, [string, unknown][]> {
     identityProviderSubjects: collect(store.identityProviderSubjects),
     idpIssuanceCounters: collect(store.idpIssuanceCounters),
     rateLimits: collect(store.rateLimits),
+    oauthClients: collect(store.oauthClients),
+    calibrationCopies: collect(store.calibrationCopies),
   };
 }
 
@@ -142,6 +160,24 @@ describe('SqliteStore — Store surface', () => {
     store.identities.set(identity.id, updated);
     expect(store.identities.size).toBe(2);
     expect(store.identities.get(identity.id)).toEqual(updated);
+
+    // Delete semantics — returns true when a row was removed, false when missing.
+    expect(store.identities.delete('idn_missing' as never)).toBe(false);
+    expect(store.identities.delete(identity.id)).toBe(true);
+    expect(store.identities.delete(identity.id)).toBe(false);
+    expect(store.identities.size).toBe(1);
+    expect(store.identities.get(identity.id)).toBeUndefined();
+    expect(store.identities.get(second.id)).toEqual(second);
+
+    // Delete rolls back inside a failing transaction.
+    expect(() =>
+      store.transact(() => {
+        expect(store.identities.delete(second.id)).toBe(true);
+        throw new Error('rollback delete');
+      }),
+    ).toThrow('rollback delete');
+    expect(store.identities.size).toBe(1);
+    expect(store.identities.get(second.id)).toEqual(second);
     store.close();
   });
 

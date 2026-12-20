@@ -43,7 +43,7 @@ function renderClusterTable(pairs: CuratorIdentityClustersPageData['pairs']): Ra
       'No pairs above the cross-cause signal floor. Either no two identities co-vote across multiple causes yet, or every observed pair sits below the cutoff.',
     );
   }
-  return html`<table class="cluster-table">
+  return html`<div class="table-wrap"><table class="cluster-table">
 <thead><tr><th>Identity A</th><th>Identity B</th><th>Causes</th><th>Shared proposals</th></tr></thead>
 <tbody>
 ${pairs.map(
@@ -55,5 +55,5 @@ ${pairs.map(
 </tr>`,
 )}
 </tbody>
-</table>`;
+</table></div>`;
 }

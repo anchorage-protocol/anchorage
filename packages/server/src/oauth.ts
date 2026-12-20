@@ -1,5 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { GithubOAuthAuthenticator } from './auth-github.js';
+import type { OrcidOAuthAuthenticator } from './auth-orcid.js';
+import { ServerError } from './errors.js';
+import type { Server } from './server.js';
+import type { OAuthRegisteredClient } from './store.js';
 
 // MCP-spec OAuth 2.1 authorization server, co-hosted with the
 // resource server (PRD §MCP authorization). The MCP authorization
@@ -7,22 +11,21 @@ import type { GithubOAuthAuthenticator } from './auth-github.js';
 // must publish RFC 9728 protected-resource metadata, answer an
 // unauthenticated `/mcp` with `401 + WWW-Authenticate:
 // resource_metadata=...`, and point at an authorization server. The
-// spec allows the AS to be co-hosted; GitHub itself is *not* a
-// spec-compliant MCP AS (no RFC 8414 metadata at a discoverable
-// URL, no PKCE discovery, no `resource` parameter), so Anchorage
-// hosts its own thin AS and bridges to GitHub's browser
-// authorization-code flow behind it.
+// spec allows the AS to be co-hosted; upstream IdPs (GitHub, ORCID)
+// are *not* spec-compliant MCP ASes (no RFC 8414 metadata at a
+// discoverable URL, no PKCE discovery, no `resource` parameter), so
+// Anchorage hosts its own thin AS and bridges to the configured
+// upstream browser authorization-code flow(s) behind it.
 //
 // The access token this AS issues *is* the existing agent-credential
-// bearer secret (`GithubOAuthAuthenticator.completeWebSignin` →
-// `bindAgentCredential`). Nothing downstream of `/mcp` changes: the
-// same `extractBearer` → `authenticator.authenticate` → SHA-256
-// lookup runs byte-for-byte as before. The OAuth layer is purely a
-// standards-compliant *front door* that produces the same artifact
-// the manual device flow produced — so the sim≡prod invariant holds
-// (the testbed/HarnessAuthenticator path never constructs this
-// object; it is wired only when `githubAuth` is, exactly like the
-// `/auth/github/*` device routes).
+// bearer secret (`completeWebSignin` → `bindAgentCredential`).
+// Nothing downstream of `/mcp` changes: the same `extractBearer` →
+// `authenticator.authenticate` → SHA-256 lookup runs byte-for-byte
+// as before. The OAuth layer is purely a standards-compliant *front
+// door* that produces the same artifact the manual device flow
+// produced — so the sim≡prod invariant holds (the testbed /
+// HarnessAuthenticator path never constructs this object; it is
+// wired only when at least one production IdP is).
 //
 // Audience binding (RFC 8707): the token is an opaque secret, not a
 // JWT with an `aud` claim. Audience is satisfied *structurally* — a
@@ -30,34 +33,23 @@ import type { GithubOAuthAuthenticator } from './auth-github.js';
 // at its own `/mcp`, plus the `resource` parameter validated equal
 // to the canonical MCP URI at both `/authorize` and `/token`.
 //
-// Confused-deputy (spec §Confused Deputy): this AS uses a static
-// GitHub client id and forwards to GitHub, so it MUST obtain
-// per-client user consent before forwarding. The `/authorize`
-// consent interstitial is that consent — it names the requesting
-// client and its redirect host before the human is sent to GitHub.
+// Confused-deputy (spec §Confused Deputy): this AS uses static
+// upstream OAuth client ids and forwards to the chosen IdP, so it
+// MUST obtain per-client user consent before forwarding. The
+// `/authorize` consent interstitial is that consent — it names the
+// requesting client and its redirect host before the human is sent
+// to GitHub or ORCID.
 //
-// State is in-process (registered clients, pending authorize
-// sessions, one-time codes) — same single-instance posture and
-// justification as `GithubOAuthAuthenticator.flows` (PRD §What's
-// deliberately not specified here, scale-out). Codes are
-// seconds-lived; a restart at worst makes an in-flight signin retry.
+// Dynamic client registrations persist in `Store.oauthClients` so
+// clients survive restarts without losing their `client_id`. Short-
+// lived pending authorize sessions and one-time codes remain in
+// memory — codes are seconds-lived, and a restart at worst makes an
+// in-flight signin retry.
 
 export type OAuthResult =
   | { kind: 'json'; status: number; body: unknown; headers?: Record<string, string> }
   | { kind: 'html'; status: number; body: string }
   | { kind: 'redirect'; status: number; location: string };
-
-interface RegisteredClient {
-  client_id: string;
-  redirect_uris: string[];
-  client_name: string;
-  // Last time this client_id was seen at /register (creation) or
-  // /authorize. Drives idle-expiry in `gc()` and LRU eviction at the
-  // registry cap — without both, the unauthenticated RFC 7591 endpoint
-  // is an unbounded heap-growth primitive (one POST loop OOMs the
-  // instance).
-  last_seen_ms: number;
-}
 
 // Registry bounds for unauthenticated dynamic client registration.
 // MCP clients re-run DCR when their client_id stops resolving (the
@@ -95,7 +87,8 @@ interface AuthCode {
 }
 
 export interface OAuthProviderOpts {
-  gh: GithubOAuthAuthenticator;
+  gh?: GithubOAuthAuthenticator;
+  orcid?: OrcidOAuthAuthenticator;
   // Public origin the instance is reached at, e.g.
   // `https://mcp.anchorage.science`. No trailing slash. The OAuth
   // issuer and the canonical resource identifier derive from it; it
@@ -109,15 +102,31 @@ const AUTH_SESSION_TTL_MS = 10 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 
 export class OAuthProvider {
-  private readonly gh: GithubOAuthAuthenticator;
+  private readonly gh: GithubOAuthAuthenticator | undefined;
+  private readonly orcid: OrcidOAuthAuthenticator | undefined;
+  private readonly server: Server;
   private readonly baseUrl: string;
   private readonly log: (message: string, fields?: Record<string, unknown>) => void;
-  private readonly clients = new Map<string, RegisteredClient>();
   private readonly sessions = new Map<string, AuthSession>();
   private readonly codes = new Map<string, AuthCode>();
 
   constructor(opts: OAuthProviderOpts) {
+    const primary = opts.gh ?? opts.orcid;
+    if (!primary) {
+      throw new ServerError(
+        'invalid_input',
+        'OAuthProvider requires at least one authenticator (gh or orcid)',
+      );
+    }
+    if (opts.gh && opts.orcid && opts.gh.server !== opts.orcid.server) {
+      throw new ServerError(
+        'invalid_input',
+        'OAuthProvider authenticators must belong to the same Server instance',
+      );
+    }
     this.gh = opts.gh;
+    this.orcid = opts.orcid;
+    this.server = primary.server;
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.log = opts.log ?? (() => {});
   }
@@ -128,13 +137,17 @@ export class OAuthProvider {
     return `${this.baseUrl}/mcp`;
   }
 
-  private get callbackUrl(): string {
+  private get githubCallbackUrl(): string {
     return `${this.baseUrl}/auth/github/callback`;
+  }
+
+  private get orcidCallbackUrl(): string {
+    return `${this.baseUrl}/auth/orcid/callback`;
   }
 
   // Full `WWW-Authenticate` header value for `/mcp` 401s (RFC 9728
   // §5.1). No `scope` parameter: this AS uses no OAuth scopes (the
-  // GitHub scope set is fixed server-side).
+  // upstream IdP scope sets are fixed server-side).
   wwwAuthenticate(): string {
     return `Bearer resource_metadata="${this.baseUrl}/.well-known/oauth-protected-resource"`;
   }
@@ -197,25 +210,26 @@ export class OAuthProvider {
       typeof obj['client_name'] === 'string' && obj['client_name'].length > 0
         ? (obj['client_name'] as string).slice(0, 200)
         : 'MCP client';
+    const clients = this.server.store.oauthClients;
     // LRU eviction at the cap: registration stays open (refusing at
     // the cap would let an attacker lock new clients out), the oldest
     // idle registration pays, and an evicted legitimate client
     // re-registers transparently on its next connect.
-    if (this.clients.size >= MAX_REGISTERED_CLIENTS) {
-      let oldest: RegisteredClient | undefined;
-      for (const c of this.clients.values()) {
+    if (clients.size >= MAX_REGISTERED_CLIENTS) {
+      let oldest: OAuthRegisteredClient | undefined;
+      for (const c of clients.values()) {
         if (!oldest || c.last_seen_ms < oldest.last_seen_ms) oldest = c;
       }
-      if (oldest) this.clients.delete(oldest.client_id);
+      if (oldest) clients.delete(oldest.client_id);
     }
     const client_id = `anc_client_${randomToken()}`;
-    const client: RegisteredClient = {
+    const client: OAuthRegisteredClient = {
       client_id,
       redirect_uris: redirectUris as string[],
       client_name: clientName,
       last_seen_ms: this.nowMs(),
     };
-    this.clients.set(client_id, client);
+    clients.set(client_id, client);
     this.log('oauth.register', { client_id, redirect_uris: client.redirect_uris.length });
     return {
       kind: 'json',
@@ -232,8 +246,8 @@ export class OAuthProvider {
   }
 
   // OAuth 2.1 authorization endpoint. Validates the request, then
-  // renders the per-client consent interstitial whose only action
-  // links to GitHub's browser authorization (state = AS session id).
+  // renders the per-client consent interstitial whose actions link to
+  // each configured IdP's browser authorization (state = AS session id).
   authorize(query: URLSearchParams): OAuthResult {
     this.gc();
     const responseType = query.get('response_type');
@@ -250,11 +264,12 @@ export class OAuthProvider {
     if (!clientId) {
       return oauthError(400, 'invalid_request', 'client_id is required');
     }
-    const client = this.clients.get(clientId);
+    const clients = this.server.store.oauthClients;
+    const client = clients.get(clientId);
     if (!client) {
       return oauthError(400, 'invalid_client', 'unknown client_id (register first)');
     }
-    client.last_seen_ms = this.nowMs();
+    clients.set(clientId, { ...client, last_seen_ms: this.nowMs() });
     if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
       // Pre-redirect-trust failure: do NOT redirect (open-redirect
       // guard) — render the error directly.
@@ -284,11 +299,19 @@ export class OAuthProvider {
       resource,
       created_ms: this.nowMs(),
     });
-    const githubUrl = this.gh.api.webAuthorizeUrl(this.callbackUrl, sid);
+    const githubUrl = this.gh
+      ? this.gh.api.webAuthorizeUrl(this.githubCallbackUrl, sid)
+      : undefined;
+    const orcidUrl = this.orcid
+      ? this.orcid.api.webAuthorizeUrl(this.orcidCallbackUrl, sid)
+      : undefined;
     return {
       kind: 'html',
       status: 200,
-      body: consentPage(client.client_name, hostOf(redirectUri), githubUrl),
+      body: consentPage(client.client_name, hostOf(redirectUri), {
+        ...(githubUrl !== undefined ? { githubUrl } : {}),
+        ...(orcidUrl !== undefined ? { orcidUrl } : {}),
+      }),
     };
   }
 
@@ -298,6 +321,9 @@ export class OAuthProvider {
   // MCP client.
   async githubCallback(query: URLSearchParams): Promise<OAuthResult> {
     this.gc();
+    if (!this.gh) {
+      return oauthError(400, 'invalid_request', 'github authentication is not configured');
+    }
     const sid = query.get('state');
     const ghCode = query.get('code');
     const ghError = query.get('error');
@@ -313,7 +339,7 @@ export class OAuthProvider {
     }
     this.sessions.delete(sid);
 
-    const minted = await this.gh.completeWebSignin(ghCode, this.callbackUrl);
+    const minted = await this.gh.completeWebSignin(ghCode, this.githubCallbackUrl);
 
     const code = randomToken();
     this.codes.set(code, {
@@ -328,6 +354,55 @@ export class OAuthProvider {
     this.log('oauth.authorized', {
       identity_id: minted.identity_id,
       github_login: minted.github_login,
+    });
+
+    const loc = new URL(session.redirect_uri);
+    loc.searchParams.set('code', code);
+    if (session.client_state !== undefined) {
+      loc.searchParams.set('state', session.client_state);
+    }
+    return { kind: 'redirect', status: 302, location: loc.toString() };
+  }
+
+  // ORCID redirect target. Exchanges the ORCID authorization code via
+  // `OrcidOAuthAuthenticator.completeWebSignin`, issues a one-time
+  // PKCE-bound Anchorage authorization code, and 302s back to the MCP
+  // client.
+  async orcidCallback(query: URLSearchParams): Promise<OAuthResult> {
+    this.gc();
+    if (!this.orcid) {
+      return oauthError(400, 'invalid_request', 'orcid authentication is not configured');
+    }
+    const sid = query.get('state');
+    const orcidCode = query.get('code');
+    const orcidError = query.get('error');
+    if (orcidError) {
+      return oauthError(400, 'access_denied', `orcid authorization failed: ${orcidError}`);
+    }
+    if (!sid || !orcidCode) {
+      return oauthError(400, 'invalid_request', 'missing state or code');
+    }
+    const session = this.sessions.get(sid);
+    if (!session) {
+      return oauthError(400, 'invalid_request', 'unknown or expired authorization session');
+    }
+    this.sessions.delete(sid);
+
+    const minted = await this.orcid.completeWebSignin(orcidCode, this.orcidCallbackUrl);
+
+    const code = randomToken();
+    this.codes.set(code, {
+      secret: minted.secret,
+      client_id: session.client_id,
+      code_challenge: session.code_challenge,
+      redirect_uri: session.redirect_uri,
+      resource: session.resource,
+      expires_ms: this.nowMs() + AUTH_CODE_TTL_MS,
+      used: false,
+    });
+    this.log('oauth.authorized', {
+      identity_id: minted.identity_id,
+      orcid: minted.orcid,
     });
 
     const loc = new URL(session.redirect_uri);
@@ -394,13 +469,13 @@ export class OAuthProvider {
   }
 
   private nowMs(): number {
-    return Date.parse(this.gh.server.clock.now());
+    return Date.parse(this.server.clock.now());
   }
 
   // Lazy expiry — same shape as the device-flow garbage collection.
-  // Sweeps all three maps: sessions and codes on their short TTLs,
-  // and registered clients on the idle TTL (the unauthenticated
-  // registry would otherwise grow forever; see RegisteredClient).
+  // Sweeps pending sessions and codes on their short TTLs, and
+  // persisted registered clients on the idle TTL (the unauthenticated
+  // registry would otherwise grow forever).
   private gc(): void {
     const now = this.nowMs();
     for (const [k, s] of this.sessions) {
@@ -409,8 +484,13 @@ export class OAuthProvider {
     for (const [k, c] of this.codes) {
       if (now > c.expires_ms) this.codes.delete(k);
     }
-    for (const [k, c] of this.clients) {
-      if (now - c.last_seen_ms > CLIENT_IDLE_TTL_MS) this.clients.delete(k);
+    const clients = this.server.store.oauthClients;
+    const expiredClients: string[] = [];
+    for (const c of clients.values()) {
+      if (now - c.last_seen_ms > CLIENT_IDLE_TTL_MS) expiredClients.push(c.client_id);
+    }
+    for (const id of expiredClients) {
+      clients.delete(id);
     }
   }
 }
@@ -520,9 +600,38 @@ function escapeHtml(s: string): string {
 }
 
 // Per-client consent interstitial (confused-deputy mitigation). No
-// JavaScript: the only action is the link to GitHub. The redirect
-// host is shown verbatim so a user can spot a mismatched client.
-function consentPage(clientName: string, redirectHost: string, githubUrl: string): string {
+// JavaScript: the only actions are plain links to the configured
+// identity provider(s). The redirect host is shown verbatim so a
+// user can spot a mismatched client.
+function consentPage(
+  clientName: string,
+  redirectHost: string,
+  providers: { githubUrl?: string; orcidUrl?: string },
+): string {
+  const buttons: string[] = [];
+  if (providers.githubUrl !== undefined) {
+    buttons.push(
+      `<a class="btn" href="${escapeHtml(providers.githubUrl)}">Authorize with GitHub</a>`,
+    );
+  }
+  if (providers.orcidUrl !== undefined) {
+    buttons.push(
+      `<a class="btn btn-orcid" href="${escapeHtml(providers.orcidUrl)}">Authorize with ORCID</a>`,
+    );
+  }
+
+  let providerNote: string;
+  if (providers.githubUrl !== undefined && providers.orcidUrl !== undefined) {
+    providerNote =
+      'Choose an identity provider below. Anchorage uses your GitHub or ORCID account only to establish your identity and attestation level; it never gains access to your repositories or modifies your ORCID record.';
+  } else if (providers.orcidUrl !== undefined) {
+    providerNote =
+      'You will sign in with ORCID. Anchorage uses your ORCID iD only to establish your identity and attestation level; it requests read-only authentication scope.';
+  } else {
+    providerNote =
+      'You will sign in with GitHub. Anchorage uses your GitHub account only to establish your identity and attestation level; it never gains access to your repositories.';
+  }
+
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Authorize — Anchorage</title>
@@ -532,18 +641,19 @@ body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:4rem 
 .box{border:1px solid #ddd;border-radius:8px;padding:1.5rem}
 .client{font-weight:600}
 .host{font-family:ui-monospace,monospace;background:#f4f4f4;padding:.1rem .35rem;border-radius:4px}
-a.btn{display:inline-block;margin-top:1.25rem;background:#1f6feb;color:#fff;text-decoration:none;padding:.6rem 1.1rem;border-radius:6px;font-weight:600}
+.actions{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.25rem}
+a.btn{display:inline-block;background:#1f6feb;color:#fff;text-decoration:none;padding:.6rem 1.1rem;border-radius:6px;font-weight:600}
+a.btn-orcid{background:#5c8d2f}
 small{color:#666;display:block;margin-top:1rem}
 </style></head>
 <body>
 <h1>Authorize an MCP client</h1>
 <div class="box">
 <p><span class="client">${escapeHtml(clientName)}</span> is requesting authorization to act for your
-Anchorage identity. After you authorize with GitHub, results will be returned to
+Anchorage identity. After you authorize, results will be returned to
 <span class="host">${escapeHtml(redirectHost)}</span>.</p>
-<p>You will sign in with GitHub. Anchorage uses your GitHub account only to establish
-your identity and attestation level; it never gains access to your repositories.</p>
-<a class="btn" href="${escapeHtml(githubUrl)}">Authorize with GitHub</a>
+<p>${providerNote}</p>
+<div class="actions">${buttons.join('\n')}</div>
 <small>If you did not initiate this from an MCP client, close this page.</small>
 </div>
 </body></html>`;

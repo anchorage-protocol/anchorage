@@ -1,6 +1,16 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { CauseId, IdentityId, NodeId, ServerError, SubTopicId } from '@anchorage/contracts';
+import {
+  CauseId,
+  IdentityId,
+  NodeId,
+  ProposalId,
+  ServerError,
+  SubTopicId,
+} from '@anchorage/contracts';
+import { renderManuscriptBibtex, renderManuscriptMarkdown } from './exports.js';
+import { renderAtomFeed } from './feed.js';
+import { renderActivityPage } from './pages/activity.js';
 import { renderContributorPage } from './pages/contributor.js';
 import { renderCuratorIdentityClustersPage } from './pages/curator-identity-clusters.js';
 import { renderCuratorIndexPage } from './pages/curator-index.js';
@@ -10,74 +20,44 @@ import { renderHomePage } from './pages/home.js';
 import { notFoundBody } from './pages/layout.js';
 import { renderManuscriptPage } from './pages/manuscript.js';
 import { renderNodePage } from './pages/node.js';
+import { renderProposalPage } from './pages/proposal.js';
 import { renderSubTopicPage } from './pages/sub-topic.js';
 import type { AnchorageCuratorReader, AnchorageReader } from './reader.js';
 import { renderDocument } from './render.js';
 import { baselineStylesheet } from './styles.js';
 
-// `node:http`-shaped web handler. The slice 5b commitment is server-
-// rendered HTML over the in-process `AnchorageReader` — no client-
-// side framework, no JSON API for the browser to call. The handler
-// here is the entirety of the web tier: a request comes in, the
-// reader reads, an HTML page goes out.
+// `node:http`-shaped web handler for the read-only HTML, scholarly
+// export, and Atom feed surface over the in-process `AnchorageReader`.
 //
 // Routes:
-//   GET /                                        → home page (cause list)
-//   GET /sub-topic/:id                           → sub-topic page
-//   GET /node/:id                                → node-detail page (slice 5c)
-//   GET /contributor/:id                         → contributor profile (slice 5c)
-//   GET /manuscript/:id                          → manuscript projection (slice 6b)
-//   GET /curator                                 → curator console index (slice 7b, gated)
-//   GET /curator/queue?cause_id=...              → moderation queue (slice 7b, gated)
-//   GET /curator/identity-clusters               → identity-clusters view (slice 7b, gated)
-//   GET /curator/unresolvable?cause_id=...       → unresolvable-anchor view (slice 7c, gated)
+//   GET /                                        → home page (cause list + onboarding)
+//   GET /activity                                → chronological research activity timeline
+//   GET /feed.xml                                → Atom 1.0 activity feed (whole instance)
+//   GET /sub-topic/:id                           → sub-topic page (lineage + nodes + frontier)
+//   GET /sub-topic/:id/feed.xml                  → Atom 1.0 activity feed (single sub-topic)
+//   GET /node/:id                                → node-detail page
+//   GET /proposal/:id                            → public proposal detail + peer review votes
+//   GET /contributor/:id                         → contributor profile + eligibility tiers
+//   GET /manuscript/:id                          → manuscript projection HTML
+//   GET /manuscript/:id.bib                      → BibTeX export of anchor sources
+//   GET /manuscript/:id.md                       → Markdown manuscript export
+//   GET /manuscript/:id.json                     → structured JSON Manuscript export
+//   GET /curator                                 → curator console index (gated)
+//   GET /curator/queue?cause_id=...              → moderation queue (gated)
+//   GET /curator/identity-clusters               → identity-clusters view (gated)
+//   GET /curator/unresolvable?cause_id=...       → unresolvable-anchor view (gated)
 //   GET /healthz                                 → liveness probe (JSON `{ ok: true }`)
-//
-// Refusal mapping. A `ServerError` thrown by the reader (e.g. an
-// unresolvable sub-topic id, an unauthorized caller — though the
-// web service's caller is validated at boot) is caught at the top
-// level and rendered as an HTML page (404 for `not_found`,
-// 400 for `invalid_input`, 403 for `permission_denied`,
-// 500 otherwise) so the browser sees a real page rather than a JSON
-// blob. The `/healthz` probe is a JSON endpoint by convention (load
-// balancers parse JSON liveness checks more often than HTML);
-// everything else stays HTML.
-//
-// Curator console gating (slice 7b). When `curatorReader` is omitted
-// from the build, the `/curator/*` routes return 404 by route
-// absence — no curator data crosses the wire on a misconfigured
-// deployment. When configured, the route mount-point exists; the
-// upstream operator is responsible for restricting which network
-// origin reaches `/curator/*` (reverse-proxy ACL, basic auth, VPN,
-// etc.). The in-process reader holds a curator-role caller for the
-// lifetime of the deployment, and `server.resources.*`'s
-// `requireCurator` check re-asserts the role on every call so a
-// mid-flight identity revocation (`anchorage-admin revoke-identity`
-// or a curator firing `curator_revoke_identity` on themselves)
-// surfaces as `permission_denied` → 403 on the next request without
-// a restart.
 
 export interface WebHandlerOpts {
   reader: AnchorageReader;
   // Curator-side reader (slice 7b). Optional: omit to leave the
-  // `/curator/*` routes unmounted (404 by route absence). When
-  // present, mounts the curator console pages, all read-only —
-  // actions still run through MCP via the curator's agent.
+  // `/curator/*` routes unmounted (404 by route absence).
   curatorReader?: AnchorageCuratorReader;
-  // Optional in-band second factor for `/curator/*`. The primary gate
-  // stays the operator's reverse-proxy ACL (PRD §Curator console);
-  // when this token is set, the console additionally requires HTTP
-  // Basic credentials whose password equals the token (any username),
-  // so a single proxy-config mistake no longer makes the moderation
-  // queue and identity-cluster projections world-readable. Refusals
-  // are 401 + `WWW-Authenticate: Basic` so a browser prompts.
+  // Optional in-band second factor for `/curator/*`.
   curatorToken?: string;
-  // Outbound info log sink. Defaults to `console.log`. Production
-  // deployments inject structured-log sinks.
+  // Outbound info log sink. Defaults to `console.log`.
   log?: (message: string, fields?: Record<string, unknown>) => void;
-  // Hook for uncaught throws inside the request handler. Defaults
-  // to `console.error`. Sibling of the same hook in
-  // `packages/server/src/http.ts`.
+  // Hook for uncaught throws inside the request handler.
   onError?: (err: unknown, context: { method: string; pathname: string }) => void;
 }
 
@@ -117,6 +97,53 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
         return;
       }
 
+      if (pathname === '/activity') {
+        const feed = await reader.getActivityFeed({ limit: 50 });
+        log('web.page.activity', { entries: feed.entries.length });
+        sendHtml(res, 200, renderActivityPage(feed), method, 'public');
+        return;
+      }
+
+      if (pathname === '/feed.xml') {
+        const feed = await reader.getActivityFeed({ limit: 50 });
+        log('web.feed.instance', { entries: feed.entries.length });
+        const xml = renderAtomFeed({
+          title: 'Anchorage Activity Feed',
+          subtitle: 'Cooperative open research with auditable lineage.',
+          feedPath: '/feed.xml',
+          alternatePath: '/activity',
+          entries: feed.entries,
+        });
+        sendContent(res, 200, 'application/atom+xml; charset=utf-8', xml, method, 'public');
+        return;
+      }
+
+      const subTopicFeedId = matchSubTopicFeedRoute(pathname);
+      if (subTopicFeedId !== undefined) {
+        const parsed = SubTopicId.safeParse(subTopicFeedId);
+        if (!parsed.success) {
+          sendHtmlNotFound(res, 'Unknown sub-topic', `No feed at ${pathname}.`, method);
+          return;
+        }
+        const [detail, feed] = await Promise.all([
+          reader.getSubTopicDetail(parsed.data),
+          reader.getActivityFeed({ sub_topic_id: parsed.data, limit: 50 }),
+        ]);
+        log('web.feed.sub_topic', {
+          sub_topic_id: parsed.data,
+          entries: feed.entries.length,
+        });
+        const xml = renderAtomFeed({
+          title: `${detail.sub_topic.name} — Anchorage`,
+          subtitle: `${detail.cause.name}: ${detail.sub_topic.description}`,
+          feedPath: `/sub-topic/${encodeURIComponent(parsed.data)}/feed.xml`,
+          alternatePath: `/sub-topic/${encodeURIComponent(parsed.data)}`,
+          entries: feed.entries,
+        });
+        sendContent(res, 200, 'application/atom+xml; charset=utf-8', xml, method, 'public');
+        return;
+      }
+
       const subTopicId = matchSubTopicRoute(pathname);
       if (subTopicId !== undefined) {
         const parsed = SubTopicId.safeParse(subTopicId);
@@ -147,6 +174,70 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
         return;
       }
 
+      const proposalIdRaw = matchProposalRoute(pathname);
+      if (proposalIdRaw !== undefined) {
+        const parsed = ProposalId.safeParse(proposalIdRaw);
+        if (!parsed.success) {
+          sendHtmlNotFound(res, 'Unknown proposal', `No proposal at ${pathname}.`, method);
+          return;
+        }
+        const detail = await reader.getProposalDetail(parsed.data);
+        log('web.page.proposal', { proposal_id: parsed.data });
+        sendHtml(res, 200, renderProposalPage(detail), method, 'public');
+        return;
+      }
+
+      // Check scholarly export routes (`/manuscript/:id.{bib,md,json}`)
+      // before the HTML manuscript route so extension suffixes never
+      // collide with raw sub-topic IDs.
+      const manuscriptExport = matchManuscriptExportRoute(pathname);
+      if (manuscriptExport !== undefined) {
+        const parsed = SubTopicId.safeParse(manuscriptExport.id);
+        if (!parsed.success) {
+          sendHtmlNotFound(
+            res,
+            'Unknown sub-topic',
+            `No manuscript export at ${pathname}.`,
+            method,
+          );
+          return;
+        }
+        const manuscript = await reader.getManuscript(parsed.data);
+        log('web.export.manuscript', {
+          sub_topic_id: parsed.data,
+          format: manuscriptExport.format,
+        });
+        if (manuscriptExport.format === 'bib') {
+          sendContent(
+            res,
+            200,
+            'application/x-bibtex; charset=utf-8',
+            renderManuscriptBibtex(manuscript),
+            method,
+            'public',
+          );
+        } else if (manuscriptExport.format === 'md') {
+          sendContent(
+            res,
+            200,
+            'text/markdown; charset=utf-8',
+            renderManuscriptMarkdown(manuscript),
+            method,
+            'public',
+          );
+        } else {
+          sendContent(
+            res,
+            200,
+            'application/json; charset=utf-8',
+            `${JSON.stringify(manuscript, null, 2)}\n`,
+            method,
+            'public',
+          );
+        }
+        return;
+      }
+
       const manuscriptIdRaw = matchManuscriptRoute(pathname);
       if (manuscriptIdRaw !== undefined) {
         const parsed = SubTopicId.safeParse(manuscriptIdRaw);
@@ -173,18 +264,8 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
         return;
       }
 
-      // Curator console (slice 7b). The whole `/curator/*` namespace
-      // is gated by `curatorReader` being configured — without it
-      // the routes 404 by absence, so a deployment that didn't
-      // wire a curator identity never leaks curator-side data
-      // even by accident. The operator gates network access to
-      // /curator/* upstream; the in-process reader holds a curator-
-      // role caller for the lifetime of the deployment.
+      // Curator console (slice 7b). Gated by `curatorReader` presence.
       if (curatorReader !== undefined) {
-        // In-band second factor (see `curatorToken`): checked before
-        // any curator route dispatch, so no curator data is rendered
-        // — not even into a response that upstream caching might
-        // retain — without the credential.
         if (
           curatorToken !== undefined &&
           (pathname === '/curator' || pathname.startsWith('/curator/')) &&
@@ -235,11 +316,6 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
           return;
         }
         if (pathname === '/curator/unresolvable') {
-          // Slice 7c part 2 — anchors flagged by the re-verification
-          // scheduler. Optional `?cause_id=` filter mirrors the
-          // moderation-queue page. The underlying projection sorts
-          // most-recent-drift-first server-side; the page reflects
-          // whatever subset the reader returned.
           const causeIdRaw = url.searchParams.get('cause_id');
           let causeId: CauseId | undefined;
           if (causeIdRaw !== null && causeIdRaw.length > 0) {
@@ -282,20 +358,10 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
           return;
         }
         if (err.code === 'permission_denied') {
-          // Slice 7b — a curator route reached the handler but the
-          // underlying reader refused the role check. This means
-          // the curator reader was wired with a non-curator-role
-          // identity (configuration error) or the curator's role
-          // was revoked mid-flight. Both surface as 403 to the
-          // browser; the operator sees the stack via onError.
           onError(err, { method, pathname });
           sendHtmlError(res, 403, 'Forbidden', err.message, method);
           return;
         }
-        // Other typed codes (unauthorized, invalid_state, ...) fall
-        // through to 500 — they shouldn't surface on the anonymous
-        // read path under correct boot wiring. The handler surfaces
-        // the typed message; the operator sees the stack via onError.
         onError(err, { method, pathname });
         sendHtmlError(res, 500, 'Internal error', 'The server encountered an error.', method);
         return;
@@ -308,24 +374,59 @@ export function buildWebHandler(opts: WebHandlerOpts): WebHandler {
   };
 }
 
-// Path-matching helpers. Each takes a pathname and returns the raw
-// id segment (validated by the schema at the call site) or undefined
-// when the path doesn't match. Exported for testability of the
-// routing surface in isolation from the reader.
+// Path-matching helpers. Exported for isolated routing unit tests.
 
 export function matchSubTopicRoute(pathname: string): string | undefined {
   return matchSingleSegmentRoute(pathname, '/sub-topic/');
+}
+
+export function matchSubTopicFeedRoute(pathname: string): string | undefined {
+  const prefix = '/sub-topic/';
+  const suffix = '/feed.xml';
+  if (!pathname.startsWith(prefix) || !pathname.endsWith(suffix)) return undefined;
+  const rawId = pathname.slice(prefix.length, pathname.length - suffix.length);
+  if (rawId.length === 0 || rawId.includes('/')) return undefined;
+  try {
+    return decodeURIComponent(rawId);
+  } catch {
+    return undefined;
+  }
 }
 
 export function matchNodeRoute(pathname: string): string | undefined {
   return matchSingleSegmentRoute(pathname, '/node/');
 }
 
+export function matchProposalRoute(pathname: string): string | undefined {
+  return matchSingleSegmentRoute(pathname, '/proposal/');
+}
+
 export function matchContributorRoute(pathname: string): string | undefined {
   return matchSingleSegmentRoute(pathname, '/contributor/');
 }
 
+export type ManuscriptExportFormat = 'bib' | 'md' | 'json';
+
+export function matchManuscriptExportRoute(
+  pathname: string,
+): { id: string; format: ManuscriptExportFormat } | undefined {
+  const prefix = '/manuscript/';
+  if (!pathname.startsWith(prefix)) return undefined;
+  const rest = pathname.slice(prefix.length);
+  if (rest.length === 0 || rest.includes('/')) return undefined;
+  const extMatch = /^(.*)\.(bib|md|json)$/.exec(rest);
+  if (!extMatch?.[1] || !extMatch[2]) return undefined;
+  try {
+    const id = decodeURIComponent(extMatch[1]);
+    if (id.length === 0) return undefined;
+    return { id, format: extMatch[2] as ManuscriptExportFormat };
+  } catch {
+    return undefined;
+  }
+}
+
 export function matchManuscriptRoute(pathname: string): string | undefined {
+  if (matchManuscriptExportRoute(pathname) !== undefined) return undefined;
   return matchSingleSegmentRoute(pathname, '/manuscript/');
 }
 
@@ -333,9 +434,6 @@ function matchSingleSegmentRoute(pathname: string, prefix: string): string | und
   if (!pathname.startsWith(prefix)) return undefined;
   const rest = pathname.slice(prefix.length);
   if (rest.length === 0 || rest.includes('/')) return undefined;
-  // Malformed percent-encoding (`/node/%zz`) is a client-side bad URL:
-  // a non-match → 404, not an uncaught URIError → 500 + operator-error
-  // log noise from scanner traffic.
   try {
     return decodeURIComponent(rest);
   } catch {
@@ -343,12 +441,6 @@ function matchSingleSegmentRoute(pathname: string, prefix: string): string | und
   }
 }
 
-// Cache posture per response. Public pages take a short shared-cache
-// TTL (they recompute full store scans per request; a minute of edge
-// caching absorbs anonymous bursts). Curator pages and every error
-// page are `no-store` — the curator gating posture is a reverse-proxy
-// ACL upstream, and a shared cache between proxy and origin must
-// never serve curator HTML to a request the ACL would have blocked.
 type CachePolicy = 'public' | 'no-store';
 
 function sendHtml(
@@ -358,10 +450,21 @@ function sendHtml(
   method: string,
   cache: CachePolicy = 'no-store',
 ): void {
+  sendContent(res, status, 'text/html; charset=utf-8', body, method, cache);
+}
+
+function sendContent(
+  res: ServerResponse,
+  status: number,
+  contentType: string,
+  body: string,
+  method: string,
+  cache: CachePolicy = 'no-store',
+): void {
   if (res.headersSent || res.writableEnded) return;
   const buf = Buffer.from(body, 'utf8');
   res.writeHead(status, {
-    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Type': contentType,
     'Content-Length': buf.byteLength,
     'Cache-Control': cache === 'public' ? 'public, max-age=60' : 'no-store',
     ...securityHeaders(),
@@ -373,26 +476,6 @@ function sendHtml(
   }
 }
 
-// Zero-JS site: the CSP refuses scripts, frames, and every fetch
-// directive outright (also neutralizing `javascript:` navigation as a
-// second layer under refs.ts's scheme allowlist); inline styles are
-// the one allowance because the stylesheet ships in a <style> block.
-//
-// `frame-ancestors 'none'` is separate from the `default-src 'none'`
-// above it, not covered by it: `default-src` does not fall back for
-// `frame-ancestors`, so without the explicit directive any site could
-// frame these pages. Nothing here is clickjackable today (the read-UI
-// has no forms and no state-changing links), but the curator console
-// renders on the same handler and the directive costs nothing.
-//
-// HSTS is emitted unconditionally. Browsers ignore the header on plain
-// HTTP, so a local `http://127.0.0.1` boot is unaffected, and the
-// production posture is TLS at the edge with the origin on plain HTTP
-// behind it (docs/deploy.md) — which means the edge is exactly where a
-// downgrade would otherwise be available. `preload` is deliberately
-// omitted: submitting a domain to the browser preload list is an
-// operator decision with a slow reversal, not something a library
-// should make on their behalf.
 function securityHeaders(): Record<string, string> {
   return {
     'Content-Security-Policy':
@@ -432,10 +515,6 @@ function sendHtmlError(
   sendHtml(res, status, body, method);
 }
 
-// HTTP Basic credential check for the curator console's optional
-// in-band second factor. Username is ignored; the password must equal
-// the configured token. Comparison is over equal-length buffers via
-// timingSafeEqual to keep the check constant-time.
 function basicAuthPasswordMatches(req: IncomingMessage, token: string): boolean {
   const header = req.headers.authorization;
   if (typeof header !== 'string') return false;

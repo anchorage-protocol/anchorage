@@ -2,12 +2,13 @@ import type { IdentityId } from '@anchorage/contracts';
 import { buildWebHandler } from '@anchorage/web';
 import type { Caller } from './auth.js';
 import { type GithubApi, GithubApiHttp, GithubOAuthAuthenticator } from './auth-github.js';
+import { type OrcidApi, OrcidApiHttp, OrcidOAuthAuthenticator } from './auth-orcid.js';
 import { ServerError } from './errors.js';
 import { type AnchorageHttpServer, startHttpServer } from './http.js';
-import { LiveFetchVerifier } from './live-fetch-verifier.js';
+import { LiveFetchVerifier, type LiveFetchVerifierOpts } from './live-fetch-verifier.js';
 import { OAuthProvider } from './oauth.js';
 import { InProcessCuratorReader, InProcessReader } from './reader.js';
-import { Server } from './server.js';
+import { PROD_REVIEW_CONFIG, type ReviewConfig, Server } from './server.js';
 import { SqliteStore } from './sqlite-store.js';
 import type { Verifier } from './verifier.js';
 
@@ -39,21 +40,38 @@ export interface ProdConfig {
   // Port to bind. Production: behind the edge, anything works (the
   // docs default to 8080); the Dockerfile wires `EXPOSE 8080`.
   port: number;
+  // ReviewConfig preset (`ANCHORAGE_REVIEW_PRESET`). Defaults to
+  // `'prod'` (`PROD_REVIEW_CONFIG`: 24h assignment TTL, v1/v2/v3
+  // closure stack, Calibration v2, stratification, decay, attestation
+  // >= 1, rate limits, and upward synthesis frontier). Operators can
+  // explicitly select `'default'` for inert defaults.
+  review_preset?: 'prod' | 'default';
+  // Optional per-knob `ReviewConfig` overrides layered on top of the
+  // selected preset (`ANCHORAGE_REVIEW_*`).
+  review?: Partial<ReviewConfig>;
+  // Optional NCBI E-utilities API key (`ANCHORAGE_NCBI_API_KEY`) and
+  // verifier in-process LRU cap (`ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES`),
+  // passed to `LiveFetchVerifier`.
+  ncbi_api_key?: string;
+  verifier_cache_max_entries?: number;
   // GitHub OAuth configuration. Optional: a deployment that
   // intentionally omits the IdP (testbed-shaped runs, local boots
   // for development) sets `ANCHORAGE_GITHUB_CLIENT_ID` empty and the
   // `/auth/github/*` HTTP routes 404. PRD §Identity (Authenticator
   // seam) — `Server` falls back to its default `HarnessAuthenticator`
-  // in that posture, which is the testbed wiring; valid only because
-  // the testbed is the only client of the harness path.
+  // when neither GitHub nor ORCID is configured.
   github?: GithubConfig;
+  // ORCID OAuth configuration (`ANCHORAGE_ORCID_*`). Optional: can be
+  // wired alongside GitHub for multi-IdP consent or standalone as the
+  // sole production IdP.
+  orcid?: OrcidConfig;
   // Public origin the instance is reached at, e.g.
   // `https://mcp.anchorage.science` (no trailing slash). Required
-  // whenever `github` is set: the MCP-spec OAuth authorization
-  // server derives its issuer and the canonical resource identifier
-  // from it, and it cannot be reconstructed reliably from request
-  // headers behind a reverse proxy / TLS-terminating edge. Unset in
-  // the harness/testbed posture (no `github`, no OAuth surface).
+  // whenever `github` or `orcid` is set: the MCP-spec OAuth
+  // authorization server derives its issuer and the canonical
+  // resource identifier from it, and it cannot be reconstructed
+  // reliably from request headers behind a reverse proxy /
+  // TLS-terminating edge. Unset in the harness/testbed posture.
   public_base_url?: string;
   // Slice 5b — web tier wiring. The identity id of an active,
   // operator-minted reader identity (`anchorage-admin mint-reader`),
@@ -109,6 +127,13 @@ export interface ProdConfig {
   reverify_interval_ms?: number;
   reverify_max_age_ms?: number;
   reverify_batch_size?: number;
+  // Opt-in periodic stale-proposal archival scheduler. Mirrors the
+  // re-verification scheduler posture: two companion knobs travel
+  // together (`ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS` +
+  // `ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS`), driving
+  // `server.curator.archiveStaleProposals` on an unref'd interval.
+  archive_stale_interval_ms?: number;
+  archive_stale_window_seconds?: number;
 }
 
 export interface GithubConfig {
@@ -134,6 +159,14 @@ export interface GithubConfig {
   account_age_days_for_level2?: number;
 }
 
+export interface OrcidConfig {
+  client_id: string;
+  client_secret: string;
+  sandbox?: boolean;
+  issuance_cap_per_epoch?: number;
+  issuance_epoch_seconds?: number;
+}
+
 // Env → ProdConfig. Pure function so tests can pin every refusal
 // and default branch directly. Production deployments pass
 // `process.env`; the entrypoint at the bottom does that.
@@ -145,10 +178,24 @@ export function parseProdConfig(env: NodeJS.ProcessEnv): ProdConfig {
   const host = env['ANCHORAGE_HOST'] ?? '127.0.0.1';
   const port = parsePort(env['ANCHORAGE_PORT'] ?? '8080');
 
-  const client_id = env['ANCHORAGE_GITHUB_CLIENT_ID'];
+  const review_preset = parseReviewPreset(env['ANCHORAGE_REVIEW_PRESET']);
+  const review = parseReviewOverrides(env);
+
+  const ncbi_api_key_raw = env['ANCHORAGE_NCBI_API_KEY'];
+  const ncbi_api_key =
+    ncbi_api_key_raw && ncbi_api_key_raw.length > 0 ? ncbi_api_key_raw : undefined;
+  const verifier_cache_max_entries = parseOptionalPositiveInt(
+    env['ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES'],
+    'ANCHORAGE_VERIFIER_CACHE_MAX_ENTRIES',
+  );
+
+  const githubClientId = env['ANCHORAGE_GITHUB_CLIENT_ID'];
+  const orcidClientId = env['ANCHORAGE_ORCID_CLIENT_ID'];
   let github: GithubConfig | undefined;
+  let orcid: OrcidConfig | undefined;
   let public_base_url: string | undefined;
-  if (client_id && client_id.length > 0) {
+
+  if (githubClientId && githubClientId.length > 0) {
     const client_secret = env['ANCHORAGE_GITHUB_CLIENT_SECRET'];
     if (!client_secret || client_secret.length === 0) {
       throw new ServerError(
@@ -156,11 +203,30 @@ export function parseProdConfig(env: NodeJS.ProcessEnv): ProdConfig {
         "ANCHORAGE_GITHUB_CLIENT_SECRET is required when ANCHORAGE_GITHUB_CLIENT_ID is set (the MCP-spec OAuth server bridges GitHub's client-secret-authenticated web flow; see docs/deploy.md)",
       );
     }
-    const base_raw = env['ANCHORAGE_PUBLIC_BASE_URL'];
-    if (!base_raw || base_raw.length === 0) {
+    github = { client_id: githubClientId, client_secret };
+  }
+
+  if (orcidClientId && orcidClientId.length > 0) {
+    const client_secret = env['ANCHORAGE_ORCID_CLIENT_SECRET'];
+    if (!client_secret || client_secret.length === 0) {
       throw new ServerError(
         'invalid_input',
-        'ANCHORAGE_PUBLIC_BASE_URL is required when ANCHORAGE_GITHUB_CLIENT_ID is set (OAuth issuer / canonical resource URI; cannot be derived behind a proxy)',
+        "ANCHORAGE_ORCID_CLIENT_SECRET is required when ANCHORAGE_ORCID_CLIENT_ID is set (the MCP-spec OAuth server bridges ORCID's client-secret-authenticated web flow)",
+      );
+    }
+    orcid = { client_id: orcidClientId, client_secret };
+    const sandbox = parseOptionalBoolean(env['ANCHORAGE_ORCID_SANDBOX'], 'ANCHORAGE_ORCID_SANDBOX');
+    if (sandbox !== undefined) orcid.sandbox = sandbox;
+  }
+
+  if (github !== undefined || orcid !== undefined) {
+    const base_raw = env['ANCHORAGE_PUBLIC_BASE_URL'];
+    if (!base_raw || base_raw.length === 0) {
+      const triggerVar =
+        github !== undefined ? 'ANCHORAGE_GITHUB_CLIENT_ID' : 'ANCHORAGE_ORCID_CLIENT_ID';
+      throw new ServerError(
+        'invalid_input',
+        `ANCHORAGE_PUBLIC_BASE_URL is required when ${triggerVar} is set (OAuth issuer / canonical resource URI; cannot be derived behind a proxy)`,
       );
     }
     let parsedBase: URL;
@@ -183,22 +249,28 @@ export function parseProdConfig(env: NodeJS.ProcessEnv): ProdConfig {
       );
     }
     public_base_url = base_raw.replace(/\/+$/, '');
-    github = { client_id, client_secret };
+
     const cap = parseOptionalPositiveInt(
       env['ANCHORAGE_ISSUANCE_CAP_PER_EPOCH'],
       'ANCHORAGE_ISSUANCE_CAP_PER_EPOCH',
     );
-    if (cap !== undefined) github.issuance_cap_per_epoch = cap;
     const epoch = parseOptionalPositiveInt(
       env['ANCHORAGE_ISSUANCE_EPOCH_SECONDS'],
       'ANCHORAGE_ISSUANCE_EPOCH_SECONDS',
     );
-    if (epoch !== undefined) github.issuance_epoch_seconds = epoch;
-    const ageDays = parseOptionalPositiveInt(
-      env['ANCHORAGE_ATTESTATION_AGE_DAYS_FOR_LEVEL2'],
-      'ANCHORAGE_ATTESTATION_AGE_DAYS_FOR_LEVEL2',
-    );
-    if (ageDays !== undefined) github.account_age_days_for_level2 = ageDays;
+    if (github !== undefined) {
+      if (cap !== undefined) github.issuance_cap_per_epoch = cap;
+      if (epoch !== undefined) github.issuance_epoch_seconds = epoch;
+      const ageDays = parseOptionalPositiveInt(
+        env['ANCHORAGE_ATTESTATION_AGE_DAYS_FOR_LEVEL2'],
+        'ANCHORAGE_ATTESTATION_AGE_DAYS_FOR_LEVEL2',
+      );
+      if (ageDays !== undefined) github.account_age_days_for_level2 = ageDays;
+    }
+    if (orcid !== undefined) {
+      if (cap !== undefined) orcid.issuance_cap_per_epoch = cap;
+      if (epoch !== undefined) orcid.issuance_epoch_seconds = epoch;
+    }
   }
 
   const web_reader_identity_id_raw = env['ANCHORAGE_WEB_READER_IDENTITY'];
@@ -266,8 +338,39 @@ export function parseProdConfig(env: NodeJS.ProcessEnv): ProdConfig {
     );
   }
 
-  const config: ProdConfig = { db_path, host, port };
+  // Stale-proposal archival scheduler. Same companion-knob posture
+  // as the re-verification scheduler: interval is the opt-in and
+  // window_seconds is required alongside it (and refused alone).
+  const archive_stale_interval_ms = parseOptionalPositiveInt(
+    env['ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS'],
+    'ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS',
+  );
+  const archive_stale_window_seconds = parseOptionalPositiveInt(
+    env['ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS'],
+    'ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS',
+  );
+  if (archive_stale_interval_ms !== undefined) {
+    if (archive_stale_window_seconds === undefined) {
+      throw new ServerError(
+        'invalid_input',
+        'ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS is required when ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS is set',
+      );
+    }
+  } else if (archive_stale_window_seconds !== undefined) {
+    throw new ServerError(
+      'invalid_input',
+      'ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS requires ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS to enable the scheduler',
+    );
+  }
+
+  const config: ProdConfig = { db_path, host, port, review_preset };
+  if (review !== undefined) config.review = review;
+  if (ncbi_api_key !== undefined) config.ncbi_api_key = ncbi_api_key;
+  if (verifier_cache_max_entries !== undefined) {
+    config.verifier_cache_max_entries = verifier_cache_max_entries;
+  }
   if (github !== undefined) config.github = github;
+  if (orcid !== undefined) config.orcid = orcid;
   if (public_base_url !== undefined) config.public_base_url = public_base_url;
   if (web_reader_identity_id !== undefined) config.web_reader_identity_id = web_reader_identity_id;
   if (web_curator_identity_id !== undefined) {
@@ -280,7 +383,101 @@ export function parseProdConfig(env: NodeJS.ProcessEnv): ProdConfig {
     config.reverify_max_age_ms = reverify_max_age_ms as number;
     config.reverify_batch_size = reverify_batch_size as number;
   }
+  if (archive_stale_interval_ms !== undefined) {
+    config.archive_stale_interval_ms = archive_stale_interval_ms;
+    config.archive_stale_window_seconds = archive_stale_window_seconds as number;
+  }
   return config;
+}
+
+function parseReviewPreset(raw: string | undefined): 'prod' | 'default' {
+  if (raw === undefined || raw.length === 0) return 'prod';
+  if (raw === 'prod' || raw === 'default') return raw;
+  throw new ServerError(
+    'invalid_input',
+    `ANCHORAGE_REVIEW_PRESET must be 'prod' or 'default'; got '${raw}'`,
+  );
+}
+
+function parseReviewOverrides(env: NodeJS.ProcessEnv): Partial<ReviewConfig> | undefined {
+  const review: Partial<ReviewConfig> = {};
+
+  const assignmentTtl = parseOptionalPositiveIntOrInfinity(
+    env['ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS'],
+    'ANCHORAGE_REVIEW_ASSIGNMENT_TTL_SECONDS',
+  );
+  if (assignmentTtl !== undefined) review.assignment_ttl_seconds = assignmentTtl;
+
+  const minAttestation = parseOptionalNonNegativeInt(
+    env['ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL'],
+    'ANCHORAGE_REVIEW_MIN_ATTESTATION_LEVEL',
+  );
+  if (minAttestation !== undefined) review.min_attestation_level = minAttestation;
+
+  const rateLimitActions = parseOptionalPositiveIntOrInfinity(
+    env['ANCHORAGE_REVIEW_RATE_LIMIT_ACTIONS'],
+    'ANCHORAGE_REVIEW_RATE_LIMIT_ACTIONS',
+  );
+  if (rateLimitActions !== undefined) review.rate_limit_actions_per_epoch = rateLimitActions;
+
+  const rateLimitEpoch = parseOptionalPositiveIntOrInfinity(
+    env['ANCHORAGE_REVIEW_RATE_LIMIT_EPOCH_SECONDS'],
+    'ANCHORAGE_REVIEW_RATE_LIMIT_EPOCH_SECONDS',
+  );
+  if (rateLimitEpoch !== undefined) review.rate_limit_epoch_seconds = rateLimitEpoch;
+
+  const requiredVotes = parseOptionalPositiveInt(
+    env['ANCHORAGE_REVIEW_REQUIRED_VOTES'],
+    'ANCHORAGE_REVIEW_REQUIRED_VOTES',
+  );
+  if (requiredVotes !== undefined) {
+    review.votes_to_accept = requiredVotes;
+    review.votes_to_reject = requiredVotes;
+  }
+
+  const contestedVotes = parseOptionalNonNegativeInt(
+    env['ANCHORAGE_REVIEW_CONTESTED_VOTES_TO_ACCEPT'],
+    'ANCHORAGE_REVIEW_CONTESTED_VOTES_TO_ACCEPT',
+  );
+  if (contestedVotes !== undefined) review.contested_votes_to_accept = contestedVotes;
+
+  const calibrationEveryN = parseOptionalNonNegativeInt(
+    env['ANCHORAGE_REVIEW_CALIBRATION_EVERY_N'],
+    'ANCHORAGE_REVIEW_CALIBRATION_EVERY_N',
+  );
+  if (calibrationEveryN !== undefined) review.calibration_inject_every_n = calibrationEveryN;
+
+  const calibrationStagedCopies = parseOptionalBoolean(
+    env['ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES'],
+    'ANCHORAGE_REVIEW_CALIBRATION_STAGED_COPIES',
+  );
+  if (calibrationStagedCopies !== undefined) {
+    review.calibration_staged_copies = calibrationStagedCopies;
+  }
+
+  const assignmentMinRecent = parseOptionalNonNegativeNumber(
+    env['ANCHORAGE_REVIEW_ASSIGNMENT_MIN_RECENT'],
+    'ANCHORAGE_REVIEW_ASSIGNMENT_MIN_RECENT',
+  );
+  if (assignmentMinRecent !== undefined) review.assignment_min_recent = assignmentMinRecent;
+
+  const assignmentMinDemonstrated = parseOptionalNonNegativeNumber(
+    env['ANCHORAGE_REVIEW_ASSIGNMENT_MIN_DEMONSTRATED'],
+    'ANCHORAGE_REVIEW_ASSIGNMENT_MIN_DEMONSTRATED',
+  );
+  if (assignmentMinDemonstrated !== undefined) {
+    review.assignment_min_demonstrated = assignmentMinDemonstrated;
+  }
+
+  const synthesisMinExcerpts = parseOptionalNonNegativeInt(
+    env['ANCHORAGE_REVIEW_SYNTHESIS_MIN_EXCERPTS'],
+    'ANCHORAGE_REVIEW_SYNTHESIS_MIN_EXCERPTS',
+  );
+  if (synthesisMinExcerpts !== undefined) {
+    review.synthesis_frontier_min_excerpts = synthesisMinExcerpts;
+  }
+
+  return Object.keys(review).length > 0 ? review : undefined;
 }
 
 function parsePort(raw: string): number {
@@ -303,6 +500,50 @@ function parseOptionalPositiveInt(raw: string | undefined, name: string): number
   return n;
 }
 
+function parseOptionalPositiveIntOrInfinity(
+  raw: string | undefined,
+  name: string,
+): number | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (raw === 'Infinity') return Number.POSITIVE_INFINITY;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new ServerError(
+      'invalid_input',
+      `${name} must be a positive integer or 'Infinity'; got '${raw}'`,
+    );
+  }
+  return n;
+}
+
+function parseOptionalNonNegativeInt(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new ServerError('invalid_input', `${name} must be a non-negative integer; got '${raw}'`);
+  }
+  return n;
+}
+
+function parseOptionalNonNegativeNumber(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new ServerError(
+      'invalid_input',
+      `${name} must be a non-negative finite number; got '${raw}'`,
+    );
+  }
+  return n;
+}
+
+function parseOptionalBoolean(raw: string | undefined, name: string): boolean | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new ServerError('invalid_input', `${name} must be 'true' or 'false'; got '${raw}'`);
+}
+
 export interface ProdServerHandle {
   http: AnchorageHttpServer;
   // Tears down the HTTP server and closes the SQLite store. Safe to
@@ -319,6 +560,10 @@ export interface ProdServerDeps {
   // `GithubApiHttp` over `globalThis.fetch`. Tests inject
   // `FakeGithubApi`. Ignored when `config.github` is undefined.
   githubApi?: GithubApi;
+  // Override the ORCID API implementation. Defaults to `OrcidApiHttp`
+  // over `globalThis.fetch`. Tests inject `FakeOrcidApi`. Ignored
+  // when `config.orcid` is undefined.
+  orcidApi?: OrcidApi;
   // Structured-log sink. Defaults to `console.log`. Production
   // deployments wire a JSON-line logger here.
   log?: (message: string, fields?: Record<string, unknown>) => void;
@@ -327,8 +572,21 @@ export interface ProdServerDeps {
 export async function runProdServer(deps: ProdServerDeps): Promise<ProdServerHandle> {
   const log = deps.log ?? defaultLog;
   const store = new SqliteStore({ path: deps.config.db_path });
-  const verifier = deps.verifier ?? new LiveFetchVerifier();
-  const server = new Server({ store, verifier });
+  const verifierOpts: LiveFetchVerifierOpts = {};
+  if (deps.config.ncbi_api_key !== undefined) {
+    verifierOpts.ncbi_api_key = deps.config.ncbi_api_key;
+  }
+  if (deps.config.verifier_cache_max_entries !== undefined) {
+    verifierOpts.max_cache_entries = deps.config.verifier_cache_max_entries;
+  }
+  const verifier = deps.verifier ?? new LiveFetchVerifier(verifierOpts);
+  const preset = deps.config.review_preset ?? 'prod';
+  const baseReview: Partial<ReviewConfig> = preset === 'prod' ? PROD_REVIEW_CONFIG : {};
+  const review: Partial<ReviewConfig> = {
+    ...baseReview,
+    ...(deps.config.review ?? {}),
+  };
+  const server = new Server({ store, verifier, review });
 
   let githubAuth: GithubOAuthAuthenticator | undefined;
   if (deps.config.github) {
@@ -354,17 +612,41 @@ export async function runProdServer(deps: ProdServerDeps): Promise<ProdServerHan
     server.setAuthenticator(githubAuth);
   }
 
+  let orcidAuth: OrcidOAuthAuthenticator | undefined;
+  if (deps.config.orcid) {
+    const orcidApi: OrcidApi =
+      deps.orcidApi ??
+      new OrcidApiHttp({
+        client_id: deps.config.orcid.client_id,
+        client_secret: deps.config.orcid.client_secret,
+        ...(deps.config.orcid.sandbox !== undefined ? { sandbox: deps.config.orcid.sandbox } : {}),
+      });
+    const authConfig: NonNullable<
+      ConstructorParameters<typeof OrcidOAuthAuthenticator>[0]['config']
+    > = {};
+    if (deps.config.orcid.issuance_cap_per_epoch !== undefined) {
+      authConfig.issuance_cap_per_epoch = deps.config.orcid.issuance_cap_per_epoch;
+    }
+    if (deps.config.orcid.issuance_epoch_seconds !== undefined) {
+      authConfig.issuance_epoch_seconds = deps.config.orcid.issuance_epoch_seconds;
+    }
+    orcidAuth = new OrcidOAuthAuthenticator({ server, orcidApi, config: authConfig });
+    if (!githubAuth) {
+      server.setAuthenticator(orcidAuth);
+    }
+  }
+
   // MCP-spec OAuth authorization server (PRD §Identity, MCP-spec
-  // OAuth). Wired iff the GitHub IdP is — `public_base_url` is
-  // guaranteed present alongside `github` by `parseProdConfig`'s
-  // refusal block. When unwired (harness/testbed), `opts.oauth` is
+  // OAuth). Wired iff at least one IdP is configured alongside
+  // `public_base_url` (guaranteed present by `parseProdConfig`'s
+  // refusal block). When unwired (harness/testbed), `opts.oauth` is
   // omitted and the discovery/authorize/token routes 404 by
-  // absence, exactly like `/auth/github/*`; the sim≡prod posture is
-  // byte-for-byte unchanged.
+  // absence; the sim≡prod posture is byte-for-byte unchanged.
   let oauth: OAuthProvider | undefined;
-  if (githubAuth && deps.config.public_base_url !== undefined) {
+  if ((githubAuth || orcidAuth) && deps.config.public_base_url !== undefined) {
     oauth = new OAuthProvider({
-      gh: githubAuth,
+      ...(githubAuth ? { gh: githubAuth } : {}),
+      ...(orcidAuth ? { orcid: orcidAuth } : {}),
       baseUrl: deps.config.public_base_url,
       log,
     });
@@ -440,6 +722,16 @@ export async function runProdServer(deps: ProdServerDeps): Promise<ProdServerHan
     });
   }
 
+  if (
+    deps.config.archive_stale_interval_ms !== undefined &&
+    deps.config.archive_stale_window_seconds === undefined
+  ) {
+    throw new ServerError(
+      'invalid_input',
+      'archive_stale_window_seconds is required when archive_stale_interval_ms is set',
+    );
+  }
+
   const http = await startHttpServer({
     server,
     ...(githubAuth ? { githubAuth } : {}),
@@ -497,14 +789,52 @@ export async function runProdServer(deps: ProdServerDeps): Promise<ProdServerHan
     });
   }
 
+  // Periodic stale-proposal archival scheduler. Mirrors the
+  // re-verification scheduler posture: off by default, opted in via
+  // `ANCHORAGE_ARCHIVE_STALE_INTERVAL_MS` +
+  // `ANCHORAGE_ARCHIVE_STALE_WINDOW_SECONDS`. Each tick invokes
+  // `server.curator.archiveStaleProposals` and logs when any
+  // divergent staged proposals transition to `unresolved-archived`.
+  let archiveStaleTimer: NodeJS.Timeout | undefined;
+  if (deps.config.archive_stale_interval_ms !== undefined) {
+    const interval = deps.config.archive_stale_interval_ms;
+    const windowSeconds = deps.config.archive_stale_window_seconds as number;
+    const tick = (): void => {
+      try {
+        const archived = server.curator.archiveStaleProposals({
+          window_seconds: windowSeconds,
+        });
+        if (archived.length > 0) {
+          log('anchorage.archive_stale.tick', {
+            archived_count: archived.length,
+            proposal_ids: archived,
+          });
+        }
+      } catch (err) {
+        log('anchorage.archive_stale.error', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+    archiveStaleTimer = setInterval(tick, interval);
+    archiveStaleTimer.unref();
+    log('anchorage.archive_stale.started', {
+      interval_ms: interval,
+      window_seconds: windowSeconds,
+    });
+  }
+
   log('anchorage.server.started', {
     url: http.url,
     db_path: deps.config.db_path,
+    review_preset: preset,
     github_oauth: deps.config.github !== undefined,
+    orcid_oauth: deps.config.orcid !== undefined,
     mcp_oauth: oauth !== undefined,
     web_tier: webHandler !== undefined,
     curator_console: deps.config.web_curator_identity_id !== undefined,
     reverify_scheduler: reverifyTimer !== undefined,
+    archive_stale_scheduler: archiveStaleTimer !== undefined,
   });
 
   let closed = false;
@@ -514,6 +844,7 @@ export async function runProdServer(deps: ProdServerDeps): Promise<ProdServerHan
       if (closed) return;
       closed = true;
       if (reverifyTimer !== undefined) clearInterval(reverifyTimer);
+      if (archiveStaleTimer !== undefined) clearInterval(archiveStaleTimer);
       await http.close();
       store.close();
       log('anchorage.server.stopped', {});
