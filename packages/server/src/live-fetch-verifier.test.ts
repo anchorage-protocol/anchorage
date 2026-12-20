@@ -918,4 +918,37 @@ describe('LiveFetchVerifier Europe PMC Open Access full-text fallback', () => {
       offset: 0,
     });
   });
+
+  it('matches decoded XML entities in Crossref JATS abstracts on verifySpan without hitting Europe PMC or altering content_hash', async () => {
+    const crossrefJats = {
+      message: {
+        title: ['Final analysis of the BESPOKE CRC sub-cohort'],
+        abstract:
+          '<jats:p>A significant association between ctDNA positivity and inferior DFS was observed in stage II (HR=10.4; p&lt;0.0001; 95% CI 4.2&#x2013;25.6) &amp; stage III pts.</jats:p>',
+      },
+    };
+    const { fetch, calls } = stubFetch([
+      {
+        match: (u) => u.startsWith('https://api.crossref.org/works/'),
+        response: ok(crossrefJats),
+      },
+    ]);
+    const v = new LiveFetchVerifier({ fetch, full_text_fallback: true });
+
+    const verified = await v.verifyExternalRef(DOI_REF);
+    const expectedRaw =
+      'Final analysis of the BESPOKE CRC sub-cohort\n\nA significant association between ctDNA positivity and inferior DFS was observed in stage II (HR=10.4; p&lt;0.0001; 95% CI 4.2&#x2013;25.6) &amp; stage III pts.';
+    expect(verified.content_hash).toBe(
+      createHash('sha256').update(normalizeForSpanMatch(expectedRaw)).digest('hex'),
+    );
+
+    // Human-readable quote with `<`, `-`, and `&` matches directly via entity decode
+    // without issuing any Europe PMC fallback request.
+    await v.verifySpan(DOI_REF, {
+      text: 'stage II (HR=10.4; p<0.0001; 95% CI 4.2-25.6) & stage III pts.',
+      offset: 0,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain('api.crossref.org');
+  });
 });

@@ -192,6 +192,18 @@ export class LiveFetchVerifier implements Verifier {
     if (normalizeForSpanMatch(source).includes(normalizedSpan)) {
       return;
     }
+    // Crossref JATS abstracts retain XML entities (`&lt;`, `&gt;`, `&amp;`,
+    // numeric character references) in the raw cached text so `verifyExternalRef`
+    // keeps identical `content_hash` values across existing live anchors. Decode
+    // entities as a span-matching fallback before escalating to Europe PMC so
+    // human-readable quotes like `p<0.0001` match canonical Crossref abstracts
+    // directly without changing any stored hash.
+    if (
+      source.includes('&') &&
+      normalizeForSpanMatch(decodeXmlEntities(source)).includes(normalizedSpan)
+    ) {
+      return;
+    }
 
     if (this.full_text_fallback && (ref.kind === 'pmid' || ref.kind === 'doi')) {
       const fullText = await this.getOrFetchEuropePmcFullText(ref, key);
